@@ -56,6 +56,9 @@ pub struct VMInstanceSnapshot {
     globals: Vec<u128>,
     /// One element image per defined (local) table, in local-index order.
     tables: Vec<Vec<RawTableElement>>,
+    /// The instance's remaining `table.grow` budget when the tables were
+    /// captured.
+    table_allocation_room: u32,
 }
 
 impl std::fmt::Debug for VMInstanceSnapshot {
@@ -127,6 +130,7 @@ impl Instance {
             memories,
             globals,
             tables,
+            table_allocation_room: self.table_allocation_room,
         }
     }
 
@@ -170,7 +174,7 @@ impl Instance {
 
         // Tables: restore backing elements AND re-sync the vmctx inline
         // fixed-funcref arrays that `call_indirect` dispatches through.
-        self.restore_table_elements(&snap.tables);
+        self.restore_table_elements(&snap.tables, snap.table_allocation_room);
 
         self.reinitialize_passive_segments();
         Ok(())
@@ -226,28 +230,33 @@ impl Instance {
             }
         }
 
-        self.restore_table_elements(&snap.tables);
+        self.restore_table_elements(&snap.tables, snap.table_allocation_room);
         self.reinitialize_passive_segments();
         Ok(())
     }
 
-    /// Restore every defined table's raw elements, then re-sync the vmctx inline
-    /// fixed-funcref arrays. `call_indirect` dispatches through those inline
-    /// arrays, not the `VMTable` backing `vec`, so restoring the backing alone
-    /// would leave a `table.set` mutation visible to indirect calls.
-    fn restore_table_elements(&mut self, table_snaps: &[Vec<RawTableElement>]) {
-        {
-            // SAFETY: see `restore`; single-threaded reset, no aliasing.
-            let ctx = unsafe { &mut *self.context };
-            for (handle, elems) in self.tables.values().copied().zip(table_snaps) {
-                handle.get_mut(ctx).restore_elements(elems);
-            }
+    /// Restore every defined table's raw elements and the `table.grow`
+    /// budget captured with them.
+    ///
+    /// `VMTable::restore_elements` also rewrites the vmctx inline
+    /// fixed-funcref arrays that `call_indirect` dispatches through, so a
+    /// `table.set` mutation does not stay visible to indirect calls.
+    ///
+    /// The restore shrinks any table grown since the snapshot back to its
+    /// captured size, so the elements that growth took from the budget are
+    /// returned too. Otherwise every reused instance would spend the
+    /// budget a little more on each run until `table.grow` failed.
+    fn restore_table_elements(
+        &mut self,
+        table_snaps: &[Vec<RawTableElement>],
+        table_allocation_room: u32,
+    ) {
+        // SAFETY: see `restore`; single-threaded reset, no aliasing.
+        let ctx = unsafe { &mut *self.context };
+        for (handle, elems) in self.tables.values().copied().zip(table_snaps) {
+            handle.get_mut(ctx).restore_elements(elems);
         }
-        // `sync_fixed_funcref_table` takes `&self`, so iterating the keys
-        // directly borrows cleanly — no index `collect()` on the hot path.
-        for idx in self.tables.keys() {
-            self.sync_fixed_funcref_table(idx);
-        }
+        self.table_allocation_room = table_allocation_room;
     }
 
     /// Reset the passive element and data segment maps back to the module's
@@ -351,6 +360,9 @@ impl VMInstance {
 /// which is exactly what reusing the *same* instance requires.
 pub struct VMTablesSnapshot {
     tables: Vec<Vec<RawTableElement>>,
+    /// The instance's remaining `table.grow` budget when the tables were
+    /// captured.
+    table_allocation_room: u32,
 }
 
 impl std::fmt::Debug for VMTablesSnapshot {
@@ -370,7 +382,10 @@ impl Instance {
             .values()
             .map(|h| h.get(ctx).snapshot_elements())
             .collect();
-        VMTablesSnapshot { tables }
+        VMTablesSnapshot {
+            tables,
+            table_allocation_room: self.table_allocation_room,
+        }
     }
 
     /// Restore every defined table to a captured [`VMTablesSnapshot`].
@@ -380,7 +395,7 @@ impl Instance {
                 "tables snapshot does not match this instance's table count".into(),
             ));
         }
-        self.restore_table_elements(&snap.tables);
+        self.restore_table_elements(&snap.tables, snap.table_allocation_room);
         Ok(())
     }
 }

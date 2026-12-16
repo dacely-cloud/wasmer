@@ -1,7 +1,7 @@
 #[cfg(feature = "sys")]
 use crate::store::AsStoreRef;
 use crate::{
-    Extern, RuntimeError, error::InstantiationError, exports::Exports, imports::Imports,
+    Extern, RuntimeError, error::InstantiationError, exports::FrozenExports, imports::Imports,
     macros::backend::gen_rt_ty, module::Module, store::AsStoreMut,
 };
 
@@ -18,7 +18,7 @@ pub struct Instance {
     pub(crate) _inner: BackendInstance,
     pub(crate) module: Module,
     /// The exports for an instance.
-    pub exports: Exports,
+    pub exports: FrozenExports,
 }
 
 impl Instance {
@@ -79,7 +79,7 @@ impl Instance {
         Ok(Self {
             _inner,
             module: module.clone(),
-            exports,
+            exports: exports.into(),
         })
     }
 
@@ -123,7 +123,7 @@ impl Instance {
         Ok(Self {
             _inner,
             module: module.clone(),
-            exports,
+            exports: exports.into(),
         })
     }
 

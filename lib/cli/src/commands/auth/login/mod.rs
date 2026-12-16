@@ -108,7 +108,7 @@ impl Login {
         opener::open_browser(&auth_url).unwrap_or_else(|_| {
             println!(
                 "⚠️ Failed to open the browser.\n
-            Please open the url: {auth_url}"
+            Please open the url: {auth_url}",
             );
         });
 

@@ -88,8 +88,6 @@ pub struct MachineRiscv {
     unwind_ops: Vec<(usize, UnwindOps<GPR, FPR>)>,
 }
 
-const SCRATCH_REG: GPR = GPR::X28;
-
 impl MachineRiscv {
     /// Creates a new RISC-V machine for code generation.
     pub fn new(
@@ -228,8 +226,7 @@ impl MachineRiscv {
                 })?;
                 temps.push(tmp);
                 if read_val {
-                    self.assembler
-                        .emit_ld(sz, false, Location::SIMD(tmp), src)?;
+                    self.emit_relaxed_load(sz, false, Location::SIMD(tmp), src)?;
                 }
                 Ok(Location::SIMD(tmp))
             }
@@ -326,7 +323,7 @@ impl MachineRiscv {
         src: Location,
     ) -> Result<(), CompileError> {
         let mut temps = vec![];
-        let source = self.location_to_reg(sz, src, &mut temps, ImmType::None, false, None)?;
+        let source = self.location_to_reg(sz, src, &mut temps, ImmType::None, true, None)?;
         let dest = self.location_to_reg(Size::S64, dst, &mut temps, ImmType::None, false, None)?;
         let (Location::GPR(source), Location::GPR(dest)) = (source, dest) else {
             panic!("emit_relaxed_atomic_binop3 expects locations in registers");
@@ -352,6 +349,15 @@ impl MachineRiscv {
                 } else {
                     self.assembler
                         .emit_atomic_binop(op, sz, dest, addr, source)?;
+                }
+                if sz == Size::S32 {
+                    // AMO word instructions sign-extend their result on RV64.
+                    self.assembler.emit_extend(
+                        Size::S32,
+                        false,
+                        Location::GPR(dest),
+                        Location::GPR(dest),
+                    )?;
                 }
                 self.assembler.emit_rwfence()?;
             }
@@ -473,10 +479,9 @@ impl MachineRiscv {
                         )?;
                         self.assembler
                             .emit_reserved_sd(Size::S32, tmp, aligned_addr, tmp)?;
-                        let tmp2 = self.acquire_temp_gpr().ok_or_else(|| {
-                            CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
-                        })?;
-                        temps.push(tmp2);
+                        // The following 2 register don't have a liveness intersection, reuse it.
+                        let tmp2 = addr;
+
                         self.assembler
                             .emit_on_true_label(Location::GPR(tmp), label_retry, tmp2)?;
 
@@ -601,12 +606,31 @@ impl MachineRiscv {
                 })?;
                 temps.push(cond);
 
+                if size == Size::S32 {
+                    // Zero-extend the expected value so that the comparison to follow succeed.
+                    self.assembler.emit_extend(
+                        Size::S32,
+                        false,
+                        Location::GPR(cmp),
+                        Location::GPR(cmp),
+                    )?;
+                }
+
                 // main re-try loop
                 let label_retry = self.get_label();
                 let label_after_retry = self.get_label();
                 self.emit_label(label_retry)?;
 
                 self.assembler.emit_reserved_ld(size, value, addr)?;
+                if size == Size::S32 {
+                    // LR.W sign-extends the loaded word on RV64.
+                    self.assembler.emit_extend(
+                        Size::S32,
+                        false,
+                        Location::GPR(value),
+                        Location::GPR(value),
+                    )?;
+                }
                 self.assembler.emit_cmp(
                     Condition::Eq,
                     Location::GPR(value),
@@ -629,10 +653,8 @@ impl MachineRiscv {
                 self.assembler.emit_mov(size, Location::GPR(value), dst)?;
             }
             Size::S8 | Size::S16 => {
-                let value = self.acquire_temp_gpr().ok_or_else(|| {
-                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
-                })?;
-                temps.push(value);
+                // We're tight with the number of available registers.
+                let value = SCRATCH_REG;
                 let tmp = self.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
@@ -645,10 +667,6 @@ impl MachineRiscv {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 temps.push(bit_mask);
-                let cond = self.acquire_temp_gpr().ok_or_else(|| {
-                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
-                })?;
-                temps.push(cond);
 
                 // before the loop
                 self.assembler.emit_and(
@@ -714,6 +732,9 @@ impl MachineRiscv {
                     Location::GPR(bit_mask),
                     Location::GPR(tmp),
                 )?;
+
+                // The following 2 register don't have a liveness intersection, reuse it.
+                let cond = tmp;
 
                 self.assembler.emit_cmp(
                     Condition::Eq,
@@ -793,7 +814,16 @@ impl MachineRiscv {
         let mut gprs = vec![];
         let src1 = self.location_to_fpr(sz, src1, &mut temps, ImmType::None, true)?;
         let src2 = self.location_to_fpr(sz, src2, &mut temps, allow_imm, true)?;
-        let dest = self.location_to_fpr(sz, dst, &mut temps, ImmType::None, false)?;
+        let dest = if return_nan_if_present {
+            // The destination may alias either input, which must survive the NaN checks.
+            let tmp = self.acquire_temp_simd().ok_or_else(|| {
+                CompileError::Codegen("singlepass cannot acquire temp fpr".to_owned())
+            })?;
+            temps.push(tmp);
+            Location::SIMD(tmp)
+        } else {
+            self.location_to_fpr(sz, dst, &mut temps, ImmType::None, false)?
+        };
 
         let label_after = self.get_label();
         if return_nan_if_present {
@@ -1784,17 +1814,21 @@ impl MachineRiscv {
         let tmp = self.acquire_temp_gpr().ok_or_else(|| {
             CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
         })?;
-
         let loc = self.location_to_fpr(size, loc, &mut fprs, ImmType::None, true)?;
+        // Note we allocate an extra register as `loc` can point to a same register as `ret`.
+        let input = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp fpr".to_owned())
+        })?;
+        fprs.push(input);
+        self.assembler.emit_mov(size, loc, Location::SIMD(input))?;
+        let loc = Location::SIMD(input);
+
         let dest = self.location_to_fpr(size, ret, &mut fprs, ImmType::None, false)?;
 
         let cond = self.acquire_temp_gpr().ok_or_else(|| {
             CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
         })?;
         let tmp1 = self.acquire_temp_simd().ok_or_else(|| {
-            CompileError::Codegen("singlepass cannot acquire temp fpr".to_owned())
-        })?;
-        let tmp2 = self.acquire_temp_simd().ok_or_else(|| {
             CompileError::Codegen("singlepass cannot acquire temp fpr".to_owned())
         })?;
 
@@ -1825,19 +1859,19 @@ impl MachineRiscv {
                 .emit_mov_imm(Location::GPR(cond), 0x4330000000000000)?;
             self.assembler
                 .emit_mov(Size::S64, Location::GPR(cond), Location::SIMD(tmp1))?;
-            self.f64_abs(loc, Location::SIMD(tmp2))?;
+            self.f64_abs(loc, dest)?;
         } else {
             assert!(size == Size::S32);
             self.assembler
                 .emit_mov_imm(Location::GPR(cond), 0x4b000000)?;
             self.assembler
                 .emit_mov(Size::S32, Location::GPR(cond), Location::SIMD(tmp1))?;
-            self.f32_abs(loc, Location::SIMD(tmp2))?;
+            self.f32_abs(loc, dest)?;
         }
         self.emit_relaxed_fcmp(
             Condition::Lt,
             size,
-            Location::SIMD(tmp2),
+            dest,
             Location::SIMD(tmp1),
             Location::GPR(cond),
         )?;
@@ -1862,7 +1896,6 @@ impl MachineRiscv {
         self.release_gpr(tmp);
         self.release_gpr(cond);
         self.release_simd(tmp1);
-        self.release_simd(tmp2);
         Ok(())
     }
 
@@ -1926,8 +1959,8 @@ impl Machine for MachineRiscv {
 
     fn pick_gpr(&self) -> Option<Self::GPR> {
         use GPR::*;
-        // Ignore X28 as we use it as a scratch register
-        static REGS: &[GPR] = &[X5, X6, X7, X29, X30, X31];
+        // X28 and X29 are reserved scratch registers.
+        static REGS: &[GPR] = &[X5, X6, X7, X30, X31];
         for r in REGS {
             if !self.used_gprs_contains(r) {
                 return Some(*r);
@@ -1990,7 +2023,7 @@ impl Machine for MachineRiscv {
         for r in used_gprs.iter() {
             self.assembler.emit_push(Size::S64, Location::GPR(*r))?;
         }
-        Ok(used_gprs.len() * 16)
+        Ok(used_gprs.len() * 8)
     }
 
     fn pop_used_gpr(&mut self, used_gprs: &[Self::GPR]) -> Result<(), CompileError> {
@@ -2013,7 +2046,7 @@ impl Machine for MachineRiscv {
 
     fn pick_temp_simd(&self) -> Option<FPR> {
         use FPR::*;
-        static REGS: &[FPR] = &[F28, F29, F31];
+        static REGS: &[FPR] = &[F28, F29, F30, F31];
         for r in REGS {
             if !self.used_fp_contains(r) {
                 return Some(*r);
@@ -2352,15 +2385,17 @@ impl Machine for MachineRiscv {
                 let addr = if ImmType::Bits12.compatible_imm(offset as _) {
                     dest
                 } else {
+                    // Prologue probes run before argument registers are saved, and
+                    // move_location_for_native can pass SCRATCH_REG as the source.
                     self.assembler
-                        .emit_mov_imm(Location::GPR(SCRATCH_REG), offset as _)?;
+                        .emit_mov_imm(Location::GPR(SCRATCH2_REG), offset as _)?;
                     self.assembler.emit_add(
                         Size::S64,
                         Location::GPR(addr),
-                        Location::GPR(SCRATCH_REG),
-                        Location::GPR(SCRATCH_REG),
+                        Location::GPR(SCRATCH2_REG),
+                        Location::GPR(SCRATCH2_REG),
                     )?;
-                    Location::Memory(SCRATCH_REG, 0)
+                    Location::Memory(SCRATCH2_REG, 0)
                 };
                 self.assembler.emit_sd(size, source, addr)
             }
@@ -2377,15 +2412,16 @@ impl Machine for MachineRiscv {
                 let addr = if ImmType::Bits12.compatible_imm(offset as _) {
                     source
                 } else {
+                    // move_location_for_native can use SCRATCH_REG as the destination.
                     self.assembler
-                        .emit_mov_imm(Location::GPR(SCRATCH_REG), offset as _)?;
+                        .emit_mov_imm(Location::GPR(SCRATCH2_REG), offset as _)?;
                     self.assembler.emit_add(
                         Size::S64,
                         Location::GPR(addr),
-                        Location::GPR(SCRATCH_REG),
-                        Location::GPR(SCRATCH_REG),
+                        Location::GPR(SCRATCH2_REG),
+                        Location::GPR(SCRATCH2_REG),
                     )?;
-                    Location::Memory(SCRATCH_REG, 0)
+                    Location::Memory(SCRATCH2_REG, 0)
                 };
                 self.assembler.emit_ld(size, false, dest, addr)
             }
@@ -2416,7 +2452,7 @@ impl Machine for MachineRiscv {
                 dst
             }
             (_, _, Location::Memory(_, _)) => {
-                self.assembler.emit_ld(size_val, signed, dst, source)?;
+                self.emit_relaxed_load(size_val, signed, dst, source)?;
                 dst
             }
             _ => codegen_error!(

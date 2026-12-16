@@ -87,6 +87,138 @@ fn table_reset_visible_to_call_indirect() {
     );
 }
 
+/// A fixed-size (`min == max`) funcref table. Compiled code dispatches
+/// `call_indirect` on such a table through the vmctx inline anyfunc cache
+/// rather than the `VMTable` backing vec, so every restore path must rewrite
+/// that cache too.
+const FIXED_TABLE_WAT: &str = r#"
+(module
+  (type $sig (func (result i32)))
+  (table $t 3 3 funcref)
+  (elem (i32.const 0) $f0)
+  (elem declare func $f1)
+  (func $f0 (result i32) (i32.const 100))
+  (func $f1 (result i32) (i32.const 200))
+  (func (export "set_slot0_f1")
+    (table.set $t (i32.const 0) (ref.func $f1)))
+  (func (export "call0") (result i32)
+    (call_indirect $t (type $sig) (i32.const 0)))
+)
+"#;
+
+#[test]
+fn fixed_table_reset_visible_to_call_indirect() {
+    let mut store = Store::default();
+    let module = Module::new(&store, FIXED_TABLE_WAT).unwrap();
+    let instance = Instance::new(&mut store, &module, &imports! {}).unwrap();
+    let exports = &instance.exports;
+    let call0 = exports
+        .get_typed_function::<(), i32>(&store, "call0")
+        .unwrap();
+    let set_slot0 = exports
+        .get_typed_function::<(), ()>(&store, "set_slot0_f1")
+        .unwrap();
+
+    let full = instance.snapshot(&store).unwrap();
+    let eager = instance.snapshot_eager(&store).unwrap();
+    let tables = instance.snapshot_tables(&store).unwrap();
+    assert_eq!(
+        call0.call(&mut store).unwrap(),
+        100,
+        "baseline: slot 0 = $f0"
+    );
+
+    set_slot0.call(&mut store).unwrap();
+    assert_eq!(
+        call0.call(&mut store).unwrap(),
+        200,
+        "mutated: slot 0 = $f1"
+    );
+    instance.reset_to_snapshot(&mut store, &full).unwrap();
+    assert_eq!(
+        call0.call(&mut store).unwrap(),
+        100,
+        "full reset must restore the inline cache"
+    );
+
+    set_slot0.call(&mut store).unwrap();
+    instance
+        .reset_to_snapshot_bounded(&mut store, &eager, 0)
+        .unwrap();
+    assert_eq!(
+        call0.call(&mut store).unwrap(),
+        100,
+        "bounded reset must restore the inline cache"
+    );
+
+    set_slot0.call(&mut store).unwrap();
+    instance.reset_tables(&mut store, &tables).unwrap();
+    assert_eq!(
+        call0.call(&mut store).unwrap(),
+        100,
+        "table-only reset must restore the inline cache"
+    );
+}
+
+/// A growable funcref table. `table.grow` spends the instance's local table
+/// budget (`Tunables::max_table_elements`, 1,000,000 elements by default).
+const GROW_TABLE_WAT: &str = r#"
+(module
+  (table $t 1 funcref)
+  (func (export "grow") (param i32) (result i32)
+    (table.grow $t (ref.null func) (local.get 0)))
+)
+"#;
+
+/// More than half of the default table budget, so one run fits but two runs
+/// without a returned budget do not.
+const GROW_BY: i32 = 600_000;
+
+#[test]
+fn reset_returns_table_grow_budget() {
+    let mut store = Store::default();
+    let module = Module::new(&store, GROW_TABLE_WAT).unwrap();
+    let instance = Instance::new(&mut store, &module, &imports! {}).unwrap();
+    let grow = instance
+        .exports
+        .get_typed_function::<i32, i32>(&store, "grow")
+        .unwrap();
+
+    let full = instance.snapshot(&store).unwrap();
+    let eager = instance.snapshot_eager(&store).unwrap();
+    let tables = instance.snapshot_tables(&store).unwrap();
+
+    assert_eq!(grow.call(&mut store, GROW_BY).unwrap(), 1, "first grow");
+    assert_eq!(
+        grow.call(&mut store, GROW_BY).unwrap(),
+        -1,
+        "the budget does not cover a second grow"
+    );
+
+    instance.reset_to_snapshot(&mut store, &full).unwrap();
+    assert_eq!(
+        grow.call(&mut store, GROW_BY).unwrap(),
+        1,
+        "full reset must return the table budget"
+    );
+
+    instance
+        .reset_to_snapshot_bounded(&mut store, &eager, 0)
+        .unwrap();
+    assert_eq!(
+        grow.call(&mut store, GROW_BY).unwrap(),
+        1,
+        "bounded reset must return the table budget"
+    );
+
+    instance.reset_tables(&mut store, &tables).unwrap();
+    assert_eq!(
+        grow.call(&mut store, GROW_BY).unwrap(),
+        1,
+        "table-only reset must return the table budget"
+    );
+}
+
 #[test]
 fn snapshot_round_trip_memory_global_table() {
     let mut store = Store::default();

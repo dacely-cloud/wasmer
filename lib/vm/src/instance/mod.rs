@@ -71,6 +71,9 @@ pub(crate) struct Instance {
     /// WebAssembly table data.
     tables: BoxedSlice<LocalTableIndex, InternalStoreHandle<VMTable>>,
 
+    /// Number of local table elements that may still be allocated by this instance.
+    table_allocation_room: u32,
+
     /// WebAssembly global data.
     globals: BoxedSlice<LocalGlobalIndex, InternalStoreHandle<VMGlobal>>,
 
@@ -238,41 +241,6 @@ impl Instance {
     ) -> Option<NonNull<VMCallerCheckedAnyfunc>> {
         let offset = self.offsets.vmctx_fixed_funcref_table_anyfuncs(index)?;
         Some(NonNull::new(unsafe { self.vmctx_plus_offset(offset) }).unwrap())
-    }
-
-    fn sync_fixed_funcref_table_element(
-        &self,
-        table_index: LocalTableIndex,
-        index: u32,
-        funcref: Option<VMFuncRef>,
-    ) {
-        let Some(base) = self.fixed_funcref_table_ptr(table_index) else {
-            return;
-        };
-        unsafe {
-            *base.as_ptr().add(index as usize) = anyfunc_from_funcref(funcref);
-        }
-    }
-
-    fn sync_fixed_funcref_table(&self, table_index: LocalTableIndex) {
-        let Some(base) = self.fixed_funcref_table_ptr(table_index) else {
-            return;
-        };
-        let table = self.tables[table_index].get(self.context());
-        for index in 0..table.size() {
-            let TableElement::FuncRef(funcref) = table.get(index).unwrap() else {
-                unreachable!("fixed funcref tables cannot contain externrefs");
-            };
-            unsafe {
-                *base.as_ptr().add(index as usize) = anyfunc_from_funcref(funcref);
-            }
-        }
-    }
-
-    fn sync_fixed_funcref_table_by_index(&self, table_index: TableIndex) {
-        if let Some(local_table_index) = self.module.local_table_index(table_index) {
-            self.sync_fixed_funcref_table(local_table_index);
-        }
     }
 
     /// Get a locally defined or imported memory.
@@ -558,11 +526,18 @@ impl Instance {
         delta: u32,
         init_value: TableElement,
     ) -> Option<u32> {
+        if delta > self.table_allocation_room {
+            return None;
+        }
         let table = *self
             .tables
             .get(table_index)
             .unwrap_or_else(|| panic!("no table for index {}", table_index.index()));
-        table.get_mut(self.context_mut()).grow(delta, init_value)
+        let result = table.get_mut(self.context_mut()).grow(delta, init_value);
+        if result.is_some() {
+            self.table_allocation_room -= delta;
+        }
+        result
     }
 
     /// Grow table by the specified amount of elements.
@@ -618,15 +593,7 @@ impl Instance {
             .tables
             .get(table_index)
             .unwrap_or_else(|| panic!("no table for index {}", table_index.index()));
-        let funcref = match &val {
-            TableElement::FuncRef(funcref) => Some(*funcref),
-            TableElement::ExternRef(_) => None,
-        };
-        table.get_mut(self.context_mut()).set(index, val)?;
-        if let Some(funcref) = funcref {
-            self.sync_fixed_funcref_table_element(table_index, index, funcref);
-        }
-        Ok(())
+        table.get_mut(self.context_mut()).set(index, val)
     }
 
     /// Set table element by index for an imported table.
@@ -662,8 +629,8 @@ impl Instance {
     ///
     /// # Errors
     ///
-    /// Returns a `Trap` error when the range within the table is out of bounds
-    /// or the range within the passive element is out of bounds.
+    /// Returns a `Trap` error when the source or destination range is out of bounds,
+    /// or when the element type does not match the destination table.
     pub(crate) fn table_init(
         &mut self,
         table_index: TableIndex,
@@ -677,6 +644,9 @@ impl Instance {
         let table = self.get_table_handle(table_index);
         let table = unsafe { table.get_mut(&mut *self.context) };
         let passive_elements = self.passive_elements.borrow();
+
+        // Passive elements use `Option<VMFuncRef>` for both reference types, so `None`
+        // does not retain whether the original value was a null funcref or externref.
         let elem = passive_elements
             .get(&elem_index)
             .map_or::<&[Option<VMFuncRef>], _>(&[], |e| &**e);
@@ -688,12 +658,23 @@ impl Instance {
         }
 
         for (dst, src) in (dst..dst + len).zip(src..src + len) {
+            let element = match table.ty().ty {
+                wasmer_types::Type::FuncRef => TableElement::FuncRef(elem[src as usize]),
+                wasmer_types::Type::ExternRef => {
+                    // Externref element expressions can only produce null here.
+                    if elem[src as usize].is_none() {
+                        TableElement::ExternRef(None)
+                    } else {
+                        return Err(Trap::lib(TrapCode::TableElementTypeMismatch));
+                    }
+                }
+                _ => unreachable!(),
+            };
+
             table
-                .set(dst, TableElement::FuncRef(elem[src as usize]))
+                .set(dst, element)
                 .expect("should never panic because we already did the bounds check above");
         }
-
-        self.sync_fixed_funcref_table_by_index(table_index);
 
         Ok(())
     }
@@ -728,8 +709,6 @@ impl Instance {
                 .expect("should never panic because we already did the bounds check above");
         }
 
-        self.sync_fixed_funcref_table_by_index(table_index);
-
         Ok(())
     }
 
@@ -742,7 +721,7 @@ impl Instance {
         src: u32,
         len: u32,
     ) -> Result<(), Trap> {
-        let result = if dst_table_index == src_table_index {
+        if dst_table_index == src_table_index {
             let table = self.get_table(dst_table_index);
             table.copy_within(dst, src, len)
         } else {
@@ -764,11 +743,7 @@ impl Instance {
                     )
                 }
             }
-        };
-        result?;
-        self.sync_fixed_funcref_table_by_index(dst_table_index);
-
-        Ok(())
+        }
     }
 
     /// Drop an element.
@@ -1150,6 +1125,7 @@ impl VMInstance {
         finished_function_call_trampolines: BoxedSlice<SignatureIndex, VMTrampoline>,
         finished_memories: BoxedSlice<LocalMemoryIndex, InternalStoreHandle<VMMemory>>,
         finished_tables: BoxedSlice<LocalTableIndex, InternalStoreHandle<VMTable>>,
+        table_allocation_room: u32,
         finished_globals: BoxedSlice<LocalGlobalIndex, InternalStoreHandle<VMGlobal>>,
         tags: BoxedSlice<TagIndex, InternalStoreHandle<VMTag>>,
         imports: Imports,
@@ -1183,6 +1159,7 @@ impl VMInstance {
                     offsets,
                     memories: finished_memories,
                     tables: finished_tables,
+                    table_allocation_room,
                     tags,
                     globals: finished_globals,
                     functions: finished_functions,
@@ -1209,8 +1186,12 @@ impl VMInstance {
                         &instance.function_call_trampolines,
                         vmctx_ptr,
                     );
-                    for local_table_index in instance.tables.keys() {
-                        instance.sync_fixed_funcref_table(local_table_index);
+                    for (local_table_index, table) in instance.tables.iter() {
+                        if let Some(base) = instance.fixed_funcref_table_ptr(local_table_index) {
+                            table
+                                .get_mut(&mut *instance.context)
+                                .set_fixed_funcref_anyfuncs(base);
+                        }
                     }
                 }
 
@@ -1622,8 +1603,6 @@ fn initialize_tables(instance: &mut Instance) -> Result<(), Trap> {
                     .unwrap();
             }
         }
-
-        instance.sync_fixed_funcref_table_by_index(init.table_index);
     }
 
     Ok(())
@@ -1721,13 +1700,6 @@ fn initialize_globals(instance: &Instance) {
     }
 }
 
-fn anyfunc_from_funcref(funcref: Option<VMFuncRef>) -> VMCallerCheckedAnyfunc {
-    match funcref {
-        Some(funcref) => unsafe { *funcref.0.as_ptr() },
-        None => VMCallerCheckedAnyfunc::null(),
-    }
-}
-
 /// Eagerly builds all the `VMFuncRef`s for imported and local functions so that all
 /// future funcref operations are just looking up this data.
 fn build_funcrefs(
@@ -1759,6 +1731,7 @@ fn build_funcrefs(
         let call_trampoline = function_call_trampolines[sig_index];
         let anyfunc = VMCallerCheckedAnyfunc {
             func_ptr: func_ptr.0,
+            include_m0_param: module_info.m0_pass_param_enabled,
             type_signature_hash,
             vmctx: VMFunctionContext { vmctx: vmctx_ptr },
             call_trampoline,

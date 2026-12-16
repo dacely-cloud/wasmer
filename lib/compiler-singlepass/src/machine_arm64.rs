@@ -84,8 +84,6 @@ enum ImmType {
     OffsetDWord,
 }
 
-const SCRATCH_REG: GPR = GPR::X17;
-
 #[allow(dead_code)]
 impl MachineARM64 {
     pub fn new(target: Option<Target>) -> Self {
@@ -437,6 +435,25 @@ impl MachineARM64 {
         op(&mut self.assembler, sz, src, dest)?;
         if dst != dest && putback {
             self.move_location(sz, dest, dst)?;
+        }
+        for r in temps {
+            self.release_simd(r);
+        }
+        Ok(())
+    }
+    fn emit_relaxed_fcvt(
+        &mut self,
+        src_size: Size,
+        dst_size: Size,
+        src: Location,
+        dst: Location,
+    ) -> Result<(), CompileError> {
+        let mut temps = vec![];
+        let src = self.location_to_neon(src_size, src, &mut temps, ImmType::None, true)?;
+        let dest = self.location_to_neon(dst_size, dst, &mut temps, ImmType::None, false)?;
+        self.assembler.emit_fcvt(src_size, src, dest)?;
+        if dst != dest {
+            self.move_location(dst_size, dest, dst)?;
         }
         for r in temps {
             self.release_simd(r);
@@ -1200,34 +1217,19 @@ impl MachineARM64 {
         Ok(())
     }
 
-    fn set_default_nan(&mut self, temps: &mut Vec<GPR>) -> Result<GPR, CompileError> {
-        // temporarily set FPCR to DefaultNan
-        let old_fpcr = self.acquire_temp_gpr().ok_or_else(|| {
-            CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
-        })?;
-        temps.push(old_fpcr);
+    fn set_default_nan(&mut self) -> Result<GPR, CompileError> {
+        // Return registers may already be populated. Keep the saved FPCR out of
+        // the temp pool and X17, which move_location uses as scratch.
+        let old_fpcr = GPR::X16;
         self.assembler.emit_read_fpcr(old_fpcr)?;
-        let new_fpcr = self.acquire_temp_gpr().ok_or_else(|| {
-            CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
-        })?;
-        temps.push(new_fpcr);
-        let tmp = self.acquire_temp_gpr().ok_or_else(|| {
-            CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
-        })?;
-        temps.push(tmp);
-        self.assembler
-            .emit_mov(Size::S32, Location::Imm32(1), Location::GPR(tmp))?;
-        self.assembler
-            .emit_mov(Size::S64, Location::GPR(old_fpcr), Location::GPR(new_fpcr))?;
-        // DN is bit 25 of FPCR
-        self.assembler.emit_bfi(
+        // DN is bit 25 of FPCR.
+        self.assembler.emit_or(
             Size::S64,
-            Location::GPR(tmp),
-            25,
-            1,
-            Location::GPR(new_fpcr),
+            Location::GPR(old_fpcr),
+            Location::Imm64(1 << 25),
+            Location::GPR(SCRATCH_REG),
         )?;
-        self.assembler.emit_write_fpcr(new_fpcr)?;
+        self.assembler.emit_write_fpcr(SCRATCH_REG)?;
         Ok(old_fpcr)
     }
     fn set_trap_enabled(&mut self, temps: &mut Vec<GPR>) -> Result<GPR, CompileError> {
@@ -1409,7 +1411,7 @@ impl Machine for MachineARM64 {
     }
 
     fn push_used_gpr(&mut self, used_gprs: &[GPR]) -> Result<usize, CompileError> {
-        if used_gprs.len() % 2 == 1 {
+        if !used_gprs.len().is_multiple_of(2) {
             self.emit_push(Size::S64, Location::GPR(GPR::XzrSp))?;
         }
         for r in used_gprs.iter() {
@@ -1422,7 +1424,7 @@ impl Machine for MachineARM64 {
         for r in used_gprs.iter().rev() {
             self.emit_pop(Size::S64, Location::GPR(*r))?;
         }
-        if used_gprs.len() % 2 == 1 {
+        if !used_gprs.len().is_multiple_of(2) {
             self.emit_pop(Size::S64, Location::GPR(GPR::XzrSp))?;
         }
         Ok(())
@@ -2233,8 +2235,7 @@ impl Machine for MachineARM64 {
         output: Location,
     ) -> Result<(), CompileError> {
         let mut tempn = vec![];
-        let mut temps = vec![];
-        let old_fpcr = self.set_default_nan(&mut temps)?;
+        let old_fpcr = self.set_default_nan()?;
         // use FMAX (input, input) => output to automatically normalize the NaN
         match (sz, input, output) {
             (Size::S32, Location::SIMD(_), Location::SIMD(_)) => {
@@ -2265,9 +2266,6 @@ impl Machine for MachineARM64 {
         }
 
         self.restore_fpcr(old_fpcr)?;
-        for r in temps {
-            self.release_gpr(r);
-        }
         for r in tempn {
             self.release_simd(r);
         }
@@ -3280,7 +3278,7 @@ impl Machine for MachineARM64 {
             target_addr,
             memarg,
             false,
-            4,
+            1,
             need_check,
             imported_memories,
             offset,
@@ -3305,7 +3303,7 @@ impl Machine for MachineARM64 {
             target_addr,
             memarg,
             false,
-            4,
+            2,
             need_check,
             imported_memories,
             offset,
@@ -3416,21 +3414,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_add32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_add32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -3441,14 +3439,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -3477,21 +3471,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_add32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrb(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_add32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrb(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -3502,14 +3496,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -3538,21 +3528,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_add32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrh(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_add32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrh(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -3563,14 +3553,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -3599,21 +3585,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_sub32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_sub32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -3624,14 +3610,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -3660,21 +3642,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_sub32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrb(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_sub32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrb(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -3685,14 +3667,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -3721,21 +3699,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_sub32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrh(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_sub32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrh(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -3746,14 +3724,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -3782,21 +3756,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_and32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_and32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -3807,14 +3781,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -3843,21 +3813,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_and32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrb(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_and32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrb(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -3868,14 +3838,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -3904,21 +3870,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_and32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrh(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_and32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrh(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -3929,14 +3895,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -3965,21 +3927,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_or32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_or32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -3990,14 +3952,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4026,21 +3984,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_or32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrb(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_or32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrb(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -4051,14 +4009,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4087,21 +4041,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_or32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrh(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_or32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrh(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -4112,14 +4066,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4148,21 +4098,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_xor32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_xor32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -4173,14 +4123,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4209,21 +4155,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_xor32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrb(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_xor32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrb(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -4234,14 +4180,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4270,21 +4212,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_xor32(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrh(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_xor32(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrh(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -4295,14 +4237,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4335,15 +4273,16 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S32, loc, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp),
@@ -4354,13 +4293,12 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4393,15 +4331,16 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S32, loc, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S32, dst, Location::GPR(addr))?;
+                    .emit_ldaxrb(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
                 this.assembler.emit_stlxrb(
                     Size::S32,
                     Location::GPR(tmp),
@@ -4412,13 +4351,12 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4451,15 +4389,16 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S32, loc, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S32, dst, Location::GPR(addr))?;
+                    .emit_ldaxrh(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
                 this.assembler.emit_stlxrh(
                     Size::S32,
                     Location::GPR(tmp),
@@ -4470,13 +4409,12 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4510,8 +4448,9 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S32, new, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
@@ -4519,8 +4458,8 @@ impl Machine for MachineARM64 {
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_relaxed_cmp(Size::S32, dst, cmp)?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_relaxed_cmp(Size::S32, Location::GPR(dst), cmp)?;
                 this.assembler.emit_bcond_label(Condition::Ne, nosame)?;
                 this.assembler.emit_stlxr(
                     Size::S32,
@@ -4533,13 +4472,12 @@ impl Machine for MachineARM64 {
                 this.assembler.emit_dmb()?;
 
                 this.emit_label(nosame)?;
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4573,8 +4511,9 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S32, new, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
@@ -4582,8 +4521,8 @@ impl Machine for MachineARM64 {
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_relaxed_cmp(Size::S32, dst, cmp)?;
+                    .emit_ldaxrb(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_relaxed_cmp(Size::S32, Location::GPR(dst), cmp)?;
                 this.assembler.emit_bcond_label(Condition::Ne, nosame)?;
                 this.assembler.emit_stlxrb(
                     Size::S32,
@@ -4596,13 +4535,12 @@ impl Machine for MachineARM64 {
                 this.assembler.emit_dmb()?;
 
                 this.emit_label(nosame)?;
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4636,8 +4574,9 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S32, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S32, new, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
@@ -4645,8 +4584,8 @@ impl Machine for MachineARM64 {
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_relaxed_cmp(Size::S32, dst, cmp)?;
+                    .emit_ldaxrh(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_relaxed_cmp(Size::S32, Location::GPR(dst), cmp)?;
                 this.assembler.emit_bcond_label(Condition::Ne, nosame)?;
                 this.assembler.emit_stlxrh(
                     Size::S32,
@@ -4659,13 +4598,12 @@ impl Machine for MachineARM64 {
                 this.assembler.emit_dmb()?;
 
                 this.emit_label(nosame)?;
-                if dst != ret {
-                    this.move_location(Size::S32, ret, dst)?;
-                }
+                this.move_location(Size::S32, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -4750,7 +4688,7 @@ impl Machine for MachineARM64 {
         let dest = self.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
 
         self.assembler
-            .emit_cbz_label(Size::S64, src2, integer_division_by_zero)?;
+            .emit_cbz_label_far(Size::S64, src2, integer_division_by_zero)?;
         let offset = self.mark_instruction_with_trap_code(TrapCode::IntegerOverflow);
         self.assembler.emit_udiv(Size::S64, src1, src2, dest)?;
         if ret != dest {
@@ -5727,21 +5665,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_add64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_add64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -5752,14 +5690,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -5788,21 +5722,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_add64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrb(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_add64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrb(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -5813,14 +5747,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -5849,21 +5779,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_add64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrh(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_add64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrh(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -5874,14 +5804,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -5910,21 +5836,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_add64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_add64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -5935,14 +5861,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -5971,21 +5893,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_sub64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_sub64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -5996,14 +5918,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6032,21 +5950,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_sub64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrb(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_sub64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrb(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6057,14 +5975,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6093,21 +6007,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_sub64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrh(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_sub64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrh(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6118,14 +6032,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6154,21 +6064,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_sub64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_sub64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -6179,14 +6089,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6215,21 +6121,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_and64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_and64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6240,14 +6146,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6276,21 +6178,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_and64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrb(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_and64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrb(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6301,14 +6203,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6337,21 +6235,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_and64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrh(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_and64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrh(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6362,14 +6260,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6398,21 +6292,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_and64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_and64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -6423,14 +6317,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6459,21 +6349,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_or64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_or64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6484,14 +6374,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6520,21 +6406,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_or64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrb(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_or64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrb(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6545,14 +6431,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6581,21 +6463,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_or64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrh(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_or64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrh(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6606,14 +6488,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6642,21 +6520,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_or64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_or64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -6667,14 +6545,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6703,21 +6577,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_xor64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_xor64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6728,14 +6602,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6764,21 +6634,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_xor64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrb(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_xor64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrb(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6789,14 +6659,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6825,21 +6691,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_binop_xor64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxrh(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_xor64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxrh(
                     Size::S64,
                     Location::GPR(tmp2),
@@ -6850,14 +6716,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6886,21 +6748,21 @@ impl Machine for MachineARM64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                let mut temps = vec![];
                 let tmp1 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
                 let tmp2 = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_binop_xor64(dst, loc, Location::GPR(tmp1))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_binop_xor64(Location::GPR(dst), loc, Location::GPR(tmp1))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp2),
@@ -6911,14 +6773,10 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp2), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
-                for r in temps {
-                    this.release_gpr(r);
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 this.release_gpr(tmp1);
                 this.release_gpr(tmp2);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -6951,15 +6809,16 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S64, loc, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S64, dst, Location::GPR(addr))?;
+                    .emit_ldaxr(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
                 this.assembler.emit_stlxr(
                     Size::S64,
                     Location::GPR(tmp),
@@ -6970,13 +6829,12 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -7009,15 +6867,16 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S64, loc, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S64, dst, Location::GPR(addr))?;
+                    .emit_ldaxrb(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
                 this.assembler.emit_stlxrb(
                     Size::S64,
                     Location::GPR(tmp),
@@ -7028,13 +6887,12 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -7067,15 +6925,16 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S64, loc, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S64, dst, Location::GPR(addr))?;
+                    .emit_ldaxrh(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
                 this.assembler.emit_stlxrh(
                     Size::S64,
                     Location::GPR(tmp),
@@ -7086,13 +6945,12 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -7125,15 +6983,16 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S64, loc, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
                 this.assembler.emit_stlxr(
                     Size::S32,
                     Location::GPR(tmp),
@@ -7144,13 +7003,12 @@ impl Machine for MachineARM64 {
                     .emit_cbnz_label(Size::S32, Location::GPR(tmp), reread)?;
                 this.assembler.emit_dmb()?;
 
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -7184,8 +7042,9 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S64, new, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
@@ -7193,8 +7052,8 @@ impl Machine for MachineARM64 {
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_relaxed_cmp(Size::S64, dst, cmp)?;
+                    .emit_ldaxr(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_relaxed_cmp(Size::S64, Location::GPR(dst), cmp)?;
                 this.assembler.emit_bcond_label(Condition::Ne, nosame)?;
                 this.assembler.emit_stlxr(
                     Size::S64,
@@ -7207,13 +7066,12 @@ impl Machine for MachineARM64 {
                 this.assembler.emit_dmb()?;
 
                 this.emit_label(nosame)?;
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -7247,8 +7105,9 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S64, new, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
@@ -7256,8 +7115,8 @@ impl Machine for MachineARM64 {
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrb(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_relaxed_cmp(Size::S64, dst, cmp)?;
+                    .emit_ldaxrb(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_relaxed_cmp(Size::S64, Location::GPR(dst), cmp)?;
                 this.assembler.emit_bcond_label(Condition::Ne, nosame)?;
                 this.assembler.emit_stlxrb(
                     Size::S64,
@@ -7270,13 +7129,12 @@ impl Machine for MachineARM64 {
                 this.assembler.emit_dmb()?;
 
                 this.emit_label(nosame)?;
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -7310,8 +7168,9 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S64, new, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
@@ -7319,8 +7178,8 @@ impl Machine for MachineARM64 {
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxrh(Size::S64, dst, Location::GPR(addr))?;
-                this.emit_relaxed_cmp(Size::S64, dst, cmp)?;
+                    .emit_ldaxrh(Size::S64, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_relaxed_cmp(Size::S64, Location::GPR(dst), cmp)?;
                 this.assembler.emit_bcond_label(Condition::Ne, nosame)?;
                 this.assembler.emit_stlxrh(
                     Size::S64,
@@ -7333,13 +7192,12 @@ impl Machine for MachineARM64 {
                 this.assembler.emit_dmb()?;
 
                 this.emit_label(nosame)?;
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -7373,8 +7231,9 @@ impl Machine for MachineARM64 {
                 let tmp = this.acquire_temp_gpr().ok_or_else(|| {
                     CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
                 })?;
-                let dst =
-                    this.location_to_reg(Size::S64, ret, &mut temps, ImmType::None, false, None)?;
+                let dst = this.acquire_temp_gpr().ok_or_else(|| {
+                    CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
+                })?;
                 let org =
                     this.location_to_reg(Size::S64, new, &mut temps, ImmType::None, false, None)?;
                 let reread = this.get_label();
@@ -7382,8 +7241,8 @@ impl Machine for MachineARM64 {
 
                 this.emit_label(reread)?;
                 this.assembler
-                    .emit_ldaxr(Size::S32, dst, Location::GPR(addr))?;
-                this.emit_relaxed_cmp(Size::S64, dst, cmp)?;
+                    .emit_ldaxr(Size::S32, Location::GPR(dst), Location::GPR(addr))?;
+                this.emit_relaxed_cmp(Size::S64, Location::GPR(dst), cmp)?;
                 this.assembler.emit_bcond_label(Condition::Ne, nosame)?;
                 this.assembler.emit_stlxr(
                     Size::S32,
@@ -7396,13 +7255,12 @@ impl Machine for MachineARM64 {
                 this.assembler.emit_dmb()?;
 
                 this.emit_label(nosame)?;
-                if dst != ret {
-                    this.move_location(Size::S64, ret, dst)?;
-                }
+                this.move_location(Size::S64, Location::GPR(dst), ret)?;
                 for r in temps {
                     this.release_gpr(r);
                 }
                 this.release_gpr(tmp);
+                this.release_gpr(dst);
                 Ok(())
             },
         )
@@ -7787,11 +7645,11 @@ impl Machine for MachineARM64 {
     }
 
     fn convert_f64_f32(&mut self, loc: Location, ret: Location) -> Result<(), CompileError> {
-        self.emit_relaxed_binop_neon(Assembler::emit_fcvt, Size::S32, loc, ret, true)
+        self.emit_relaxed_fcvt(Size::S32, Size::S64, loc, ret)
     }
 
     fn convert_f32_f64(&mut self, loc: Location, ret: Location) -> Result<(), CompileError> {
-        self.emit_relaxed_binop_neon(Assembler::emit_fcvt, Size::S64, loc, ret, true)
+        self.emit_relaxed_fcvt(Size::S64, Size::S32, loc, ret)
     }
 
     fn f64_neg(&mut self, loc: Location, ret: Location) -> Result<(), CompileError> {
@@ -7979,8 +7837,7 @@ impl Machine for MachineARM64 {
         loc_b: Location,
         ret: Location,
     ) -> Result<(), CompileError> {
-        let mut temps = vec![];
-        let old_fpcr = self.set_default_nan(&mut temps)?;
+        let old_fpcr = self.set_default_nan()?;
         self.emit_relaxed_binop3_neon(
             Assembler::emit_fmin,
             Size::S64,
@@ -7989,11 +7846,7 @@ impl Machine for MachineARM64 {
             ret,
             ImmType::None,
         )?;
-        self.restore_fpcr(old_fpcr)?;
-        for r in temps {
-            self.release_gpr(r);
-        }
-        Ok(())
+        self.restore_fpcr(old_fpcr)
     }
 
     fn f64_max(
@@ -8002,8 +7855,7 @@ impl Machine for MachineARM64 {
         loc_b: Location,
         ret: Location,
     ) -> Result<(), CompileError> {
-        let mut temps = vec![];
-        let old_fpcr = self.set_default_nan(&mut temps)?;
+        let old_fpcr = self.set_default_nan()?;
         self.emit_relaxed_binop3_neon(
             Assembler::emit_fmax,
             Size::S64,
@@ -8012,11 +7864,7 @@ impl Machine for MachineARM64 {
             ret,
             ImmType::None,
         )?;
-        self.restore_fpcr(old_fpcr)?;
-        for r in temps {
-            self.release_gpr(r);
-        }
-        Ok(())
+        self.restore_fpcr(old_fpcr)
     }
 
     fn f64_add(
@@ -8264,8 +8112,7 @@ impl Machine for MachineARM64 {
         loc_b: Location,
         ret: Location,
     ) -> Result<(), CompileError> {
-        let mut temps = vec![];
-        let old_fpcr = self.set_default_nan(&mut temps)?;
+        let old_fpcr = self.set_default_nan()?;
         self.emit_relaxed_binop3_neon(
             Assembler::emit_fmin,
             Size::S32,
@@ -8274,11 +8121,7 @@ impl Machine for MachineARM64 {
             ret,
             ImmType::None,
         )?;
-        self.restore_fpcr(old_fpcr)?;
-        for r in temps {
-            self.release_gpr(r);
-        }
-        Ok(())
+        self.restore_fpcr(old_fpcr)
     }
 
     fn f32_max(
@@ -8287,8 +8130,7 @@ impl Machine for MachineARM64 {
         loc_b: Location,
         ret: Location,
     ) -> Result<(), CompileError> {
-        let mut temps = vec![];
-        let old_fpcr = self.set_default_nan(&mut temps)?;
+        let old_fpcr = self.set_default_nan()?;
         self.emit_relaxed_binop3_neon(
             Assembler::emit_fmax,
             Size::S32,
@@ -8297,11 +8139,7 @@ impl Machine for MachineARM64 {
             ret,
             ImmType::None,
         )?;
-        self.restore_fpcr(old_fpcr)?;
-        for r in temps {
-            self.release_gpr(r);
-        }
-        Ok(())
+        self.restore_fpcr(old_fpcr)
     }
 
     fn f32_add(

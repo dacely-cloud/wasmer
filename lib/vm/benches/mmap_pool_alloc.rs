@@ -8,7 +8,7 @@
 //!      first iteration. Per-iteration cost is dominated by the
 //!      `MADV_DONTNEED` reset rather than `mmap`/`munmap`.
 //!   2. multi-thread contention - N threads independently allocating
-//!      + dropping. The previous design serialised on the process-
+//!      and dropping. The previous design serialised on the process-
 //!      wide mmap_lock; the per-thread pool should give a near-flat
 //!      scaling curve up to the point where the underlying `madvise`
 //!      syscall itself becomes a bottleneck.
@@ -34,7 +34,7 @@ use wasmer_vm::{Mmap, MmapType};
 const MAPPING_SIZE: usize = 64 * 1024;
 
 fn one_alloc_free_cycle() {
-    let m = Mmap::accessible_reserved(MAPPING_SIZE, MAPPING_SIZE, None, MmapType::Private)
+    let m = Mmap::accessible_reserved(MAPPING_SIZE, MAPPING_SIZE, None, MmapType::Private, true)
         .expect("mmap");
     drop(m);
 }

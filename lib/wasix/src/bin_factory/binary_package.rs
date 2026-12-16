@@ -5,9 +5,11 @@ use std::{
 
 use anyhow::Context;
 use once_cell::sync::OnceCell;
+#[cfg(feature = "package-authoring")]
 use sha2::Digest;
 use virtual_fs::{FileSystem, MountFileSystem};
 use wasmer_config::package::{PackageHash, PackageId, PackageSource};
+#[cfg(feature = "package-authoring")]
 use wasmer_package::package::Package;
 use webc::Container;
 use webc::compat::SharedBytes;
@@ -166,18 +168,50 @@ pub struct BinaryPackage {
 
     pub when_cached: Option<u128>,
     /// The name of the [`BinaryPackageCommand`] which is this package's
-    /// entrypoint.
+    /// default entrypoint. Installed commands select their own entrypoint via
+    /// [`CommandBinaryPackage`] without modifying the shared package.
     pub entrypoint_cmd: Option<String>,
     pub hash: OnceCell<ModuleHash>,
     pub package_mounts: Option<Arc<BinaryPackageMounts>>,
     pub commands: Vec<BinaryPackageCommand>,
     pub uses: Vec<String>,
-    pub file_system_memory_footprint: u64,
 
     pub additional_host_mapped_directories: Vec<MappedDirectory>,
 }
 
+/// A command entrypoint backed by a shared, reusable package.
+#[derive(Debug, Clone)]
+pub struct CommandBinaryPackage {
+    pub package: Arc<BinaryPackage>,
+    /// The command to run when no command is explicitly selected by name.
+    pub entrypoint_cmd: Option<String>,
+}
+
+impl CommandBinaryPackage {
+    pub fn get_entrypoint_command(&self) -> Option<&BinaryPackageCommand> {
+        self.entrypoint_cmd
+            .as_deref()
+            .and_then(|name| self.package.get_command(name))
+    }
+}
+
+impl From<Arc<BinaryPackage>> for CommandBinaryPackage {
+    fn from(package: Arc<BinaryPackage>) -> Self {
+        Self {
+            entrypoint_cmd: package.entrypoint_cmd.clone(),
+            package,
+        }
+    }
+}
+
+impl From<BinaryPackage> for CommandBinaryPackage {
+    fn from(package: BinaryPackage) -> Self {
+        Arc::new(package).into()
+    }
+}
+
 impl BinaryPackage {
+    #[cfg(feature = "package-authoring")]
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn from_dir(
         dir: &Path,
@@ -344,7 +378,7 @@ impl BinaryPackage {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "package-authoring"))]
 mod tests {
     use sha2::Digest;
     use tempfile::TempDir;

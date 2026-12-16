@@ -154,7 +154,9 @@ impl MachineX86_64 {
                 RelaxMode::BothToGPR
             }
             (_, Location::Imm32(_)) | (_, Location::Imm64(_)) => RelaxMode::DstToGPR,
-            (Location::Imm64(_), Location::Memory(_, _)) => RelaxMode::SrcToGPR,
+            (Location::Imm32(_) | Location::Imm64(_), Location::Memory(_, _)) => {
+                RelaxMode::SrcToGPR
+            }
             (Location::Imm64(_), Location::GPR(_))
                 if (op as *const u8 != AssemblerX64::emit_mov as *const u8) =>
             {
@@ -534,12 +536,13 @@ impl MachineX86_64 {
             self.assembler
                 .emit_mov(Size::S64, bound_loc, Location::GPR(tmp2))?;
 
-            // We will compare the upper bound limit without having add the "temp_base" value, as it's a constant
-            self.assembler.emit_lea(
+            // Trap on underflow so zero-page memories cannot wrap the bound.
+            self.assembler.emit_sub(
                 Size::S64,
-                Location::Memory(tmp2, -(value_size as i32)),
+                Location::Imm32(value_size as u32),
                 Location::GPR(tmp2),
             )?;
+            self.assembler.emit_jmp(Condition::Carry, heap_access_oob)?;
             // Trap if the end address of the requested area is above that of the linear memory.
             self.emit_relaxed_cmp(Size::S64, Location::GPR(tmp2), Location::GPR(tmp_addr))?;
 
@@ -614,18 +617,28 @@ impl MachineX86_64 {
             codegen_error!("singlepass emit_compare_and_swap unreachable");
         }
 
-        let compare = self.reserve_unused_temp_gpr(GPR::RAX);
-        let value = if loc == Location::GPR(GPR::R14) {
-            GPR::R13
-        } else {
-            GPR::R14
-        };
-        self.assembler.emit_push(Size::S64, Location::GPR(value))?;
+        let mut temps = vec![];
 
-        self.move_location(stack_sz, loc, Location::GPR(value))?;
+        let compare = self.reserve_unused_temp_gpr(GPR::RAX);
+        temps.push(compare);
+        let value = self.acquire_temp_gpr().ok_or_else(|| {
+            CompileError::Codegen(
+                "singlepass cannot acquire temp in emit_compare_and_swap".to_owned(),
+            )
+        })?;
+        temps.push(value);
+        let return_reg = self.acquire_temp_gpr().ok_or_else(|| {
+            CompileError::Codegen(
+                "singlepass cannot acquire temp in emit_compare_and_swap".to_owned(),
+            )
+        })?;
+        temps.push(return_reg);
 
         let retry = self.assembler.get_label();
         self.emit_label(retry)?;
+
+        // The callback modifies value, so each attempt needs the original operand.
+        self.move_location(stack_sz, loc, Location::GPR(value))?;
 
         self.memory_op(
             target,
@@ -639,7 +652,7 @@ impl MachineX86_64 {
             unaligned_atomic,
             |this, addr| {
                 this.load_address(memory_sz, Location::GPR(compare), Location::Memory(addr, 0))?;
-                this.move_location(stack_sz, Location::GPR(compare), ret)?;
+                this.move_location(stack_sz, Location::GPR(compare), Location::GPR(return_reg))?;
                 cb(this, compare, value)?;
                 this.assembler.emit_lock_cmpxchg(
                     memory_sz,
@@ -651,8 +664,13 @@ impl MachineX86_64 {
 
         self.assembler.emit_jmp(Condition::NotEqual, retry)?;
 
-        self.assembler.emit_pop(Size::S64, Location::GPR(value))?;
-        self.release_gpr(compare);
+        // WARNING: the `ret` liveness overlaps with the `target` (address) - so we can't assign
+        // to `ret` inside the retry loop!
+        self.move_location(stack_sz, Location::GPR(return_reg), ret)?;
+
+        for r in temps {
+            self.release_gpr(r);
+        }
         Ok(())
     }
 
@@ -1862,6 +1880,50 @@ impl MachineX86_64 {
         self.emit_relaxed_binop(AssemblerX64::emit_xchg, sz, src, dst)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_relaxed_atomic_cmpxchg(
+        &mut self,
+        size: Size,
+        result_size: Size,
+        dst: Location,
+        addr: GPR,
+        new: Location,
+        cmp: Location,
+        compare: GPR,
+    ) -> Result<(), CompileError> {
+        debug_assert_eq!(compare, GPR::RAX);
+
+        let mut temps = vec![];
+
+        let value = self.acquire_temp_gpr().ok_or_else(|| {
+            CompileError::Codegen(
+                "singlepass cannot acquire temp in emit_compare_and_swap".to_owned(),
+            )
+        })?;
+        temps.push(value);
+        self.assembler
+            .emit_mov(result_size, cmp, Location::GPR(compare))?;
+        self.assembler
+            .emit_mov(result_size, new, Location::GPR(value))?;
+        self.assembler
+            .emit_lock_cmpxchg(size, Location::GPR(value), Location::Memory(addr, 0))?;
+        if size != result_size {
+            self.move_location_extend(
+                size,
+                false,
+                Location::GPR(compare),
+                result_size,
+                Location::GPR(compare),
+            )?;
+        }
+        self.move_location(result_size, Location::GPR(compare), dst)?;
+
+        for r in temps {
+            self.release_gpr(r);
+        }
+        Ok(())
+    }
+
     fn used_gprs_contains(&self, r: &GPR) -> bool {
         self.used_gprs.contains(r.into_index())
     }
@@ -1963,6 +2025,26 @@ impl MachineX86_64 {
     }
 }
 
+// Allocate and probe the stack frame one native page at a time. The
+// trampoline runs on the wasm stack and must not jump over its
+// one-page guard.
+fn allocate_stack_with_probe(
+    a: &mut AssemblerX64,
+    output_reporter: &mut ChunkedOutputReporter<'_>,
+    stack_offset: u32,
+) -> Result<(), CompileError> {
+    let mut remaining = stack_offset as usize;
+    while remaining != 0 {
+        let chunk = remaining.min(NATIVE_PAGE_SIZE) as u32;
+        a.emit_sub(Size::S64, Location::Imm32(chunk), Location::GPR(GPR::RSP))?;
+        a.emit_mov(Size::S64, Location::Imm32(0), Location::Memory(GPR::RSP, 0))?;
+        remaining -= chunk as usize;
+        output_reporter.check(a.get_offset().0)?;
+    }
+
+    Ok(())
+}
+
 impl Machine for MachineX86_64 {
     type GPR = GPR;
     type SIMD = XMM;
@@ -2061,9 +2143,10 @@ impl Machine for MachineX86_64 {
         None
     }
 
+    // XMM11–13 remain reserved for SSE emulation.
     fn pick_temp_simd(&self) -> Option<XMM> {
         use XMM::*;
-        static REGS: &[XMM] = &[XMM0, XMM1, XMM2];
+        static REGS: &[XMM] = &[XMM0, XMM1, XMM2, XMM8, XMM9, XMM10];
         for r in REGS {
             if !self.used_simd_contains(r) {
                 return Some(*r);
@@ -3047,7 +3130,8 @@ impl Machine for MachineX86_64 {
             let zero_path = self.assembler.get_label();
             let end = self.assembler.get_label();
 
-            self.assembler.emit_test_gpr_64(src)?;
+            self.assembler
+                .emit_test(Size::S32, Location::GPR(src), Location::GPR(src))?;
             self.assembler.emit_jmp(Condition::Equal, zero_path)?;
             self.assembler
                 .emit_bsr(Size::S32, Location::GPR(src), Location::GPR(dst))?;
@@ -3102,7 +3186,8 @@ impl Machine for MachineX86_64 {
             let zero_path = self.assembler.get_label();
             let end = self.assembler.get_label();
 
-            self.assembler.emit_test_gpr_64(src)?;
+            self.assembler
+                .emit_test(Size::S32, Location::GPR(src), Location::GPR(src))?;
             self.assembler.emit_jmp(Condition::Equal, zero_path)?;
             self.assembler
                 .emit_bsf(Size::S32, Location::GPR(src), Location::GPR(dst))?;
@@ -3584,14 +3669,7 @@ impl Machine for MachineX86_64 {
             offset,
             heap_access_oob,
             unaligned_atomic,
-            |this, addr| {
-                this.emit_relaxed_binop(
-                    AssemblerX64::emit_mov,
-                    Size::S32,
-                    value,
-                    Location::Memory(addr, 0),
-                )
-            },
+            |this, addr| this.emit_relaxed_atomic_xchg(Size::S32, value, Location::Memory(addr, 0)),
         )
     }
 
@@ -3616,14 +3694,7 @@ impl Machine for MachineX86_64 {
             offset,
             heap_access_oob,
             unaligned_atomic,
-            |this, addr| {
-                this.emit_relaxed_binop(
-                    AssemblerX64::emit_mov,
-                    Size::S8,
-                    value,
-                    Location::Memory(addr, 0),
-                )
-            },
+            |this, addr| this.emit_relaxed_atomic_xchg(Size::S8, value, Location::Memory(addr, 0)),
         )
     }
 
@@ -3648,14 +3719,7 @@ impl Machine for MachineX86_64 {
             offset,
             heap_access_oob,
             unaligned_atomic,
-            |this, addr| {
-                this.emit_relaxed_binop(
-                    AssemblerX64::emit_mov,
-                    Size::S16,
-                    value,
-                    Location::Memory(addr, 0),
-                )
-            },
+            |this, addr| this.emit_relaxed_atomic_xchg(Size::S16, value, Location::Memory(addr, 0)),
         )
     }
 
@@ -3732,6 +3796,14 @@ impl Machine for MachineX86_64 {
                 )
             },
         )?;
+        // The atomic instruction only fills up low byte, so we must explicitly zero extend it!
+        self.move_location_extend(
+            Size::S8,
+            false,
+            Location::GPR(value),
+            Size::S32,
+            Location::GPR(value),
+        )?;
         self.move_location(Size::S32, Location::GPR(value), ret)?;
         self.release_gpr(value);
         Ok(())
@@ -3770,6 +3842,14 @@ impl Machine for MachineX86_64 {
                     Location::Memory(addr, 0),
                 )
             },
+        )?;
+        // The atomic instruction only fills up low byte, so we must explicitly zero extend it!
+        self.move_location_extend(
+            Size::S16,
+            false,
+            Location::GPR(value),
+            Size::S32,
+            Location::GPR(value),
         )?;
         self.move_location(Size::S32, Location::GPR(value), ret)?;
         self.release_gpr(value);
@@ -3849,6 +3929,14 @@ impl Machine for MachineX86_64 {
                 )
             },
         )?;
+        // The atomic instruction only fills up low byte, so we must explicitly zero extend it!
+        self.move_location_extend(
+            Size::S8,
+            false,
+            Location::GPR(value),
+            Size::S32,
+            Location::GPR(value),
+        )?;
         self.move_location(Size::S32, Location::GPR(value), ret)?;
         self.release_gpr(value);
         Ok(())
@@ -3887,6 +3975,14 @@ impl Machine for MachineX86_64 {
                     Location::Memory(addr, 0),
                 )
             },
+        )?;
+        // The atomic instruction only fills the low byte, so explicitly zero-extend it.
+        self.move_location_extend(
+            Size::S16,
+            false,
+            Location::GPR(value),
+            Size::S32,
+            Location::GPR(value),
         )?;
         self.move_location(Size::S32, Location::GPR(value), ret)?;
         self.release_gpr(value);
@@ -4249,6 +4345,14 @@ impl Machine for MachineX86_64 {
                     .emit_xchg(Size::S8, Location::GPR(value), Location::Memory(addr, 0))
             },
         )?;
+        // The atomic instruction only fills the low byte, so explicitly zero-extend it.
+        self.move_location_extend(
+            Size::S8,
+            false,
+            Location::GPR(value),
+            Size::S32,
+            Location::GPR(value),
+        )?;
         self.move_location(Size::S32, Location::GPR(value), ret)?;
         self.release_gpr(value);
         Ok(())
@@ -4286,6 +4390,14 @@ impl Machine for MachineX86_64 {
                     .emit_xchg(Size::S16, Location::GPR(value), Location::Memory(addr, 0))
             },
         )?;
+        // The atomic instruction only fills the low word, so explicitly zero-extend it.
+        self.move_location_extend(
+            Size::S16,
+            false,
+            Location::GPR(value),
+            Size::S32,
+            Location::GPR(value),
+        )?;
         self.move_location(Size::S32, Location::GPR(value), ret)?;
         self.release_gpr(value);
         Ok(())
@@ -4305,21 +4417,6 @@ impl Machine for MachineX86_64 {
         unaligned_atomic: Label,
     ) -> Result<(), CompileError> {
         let compare = self.reserve_unused_temp_gpr(GPR::RAX);
-        let value = if cmp == Location::GPR(GPR::R14) {
-            if new == Location::GPR(GPR::R13) {
-                GPR::R12
-            } else {
-                GPR::R13
-            }
-        } else {
-            GPR::R14
-        };
-        self.assembler.emit_push(Size::S64, Location::GPR(value))?;
-        self.assembler
-            .emit_mov(Size::S32, cmp, Location::GPR(compare))?;
-        self.assembler
-            .emit_mov(Size::S32, new, Location::GPR(value))?;
-
         self.memory_op(
             target,
             memarg,
@@ -4331,16 +4428,9 @@ impl Machine for MachineX86_64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                this.assembler.emit_lock_cmpxchg(
-                    Size::S32,
-                    Location::GPR(value),
-                    Location::Memory(addr, 0),
-                )?;
-                this.assembler
-                    .emit_mov(Size::S32, Location::GPR(compare), ret)
+                this.emit_relaxed_atomic_cmpxchg(Size::S32, Size::S32, ret, addr, new, cmp, compare)
             },
         )?;
-        self.assembler.emit_pop(Size::S64, Location::GPR(value))?;
         self.release_gpr(compare);
         Ok(())
     }
@@ -4359,21 +4449,6 @@ impl Machine for MachineX86_64 {
         unaligned_atomic: Label,
     ) -> Result<(), CompileError> {
         let compare = self.reserve_unused_temp_gpr(GPR::RAX);
-        let value = if cmp == Location::GPR(GPR::R14) {
-            if new == Location::GPR(GPR::R13) {
-                GPR::R12
-            } else {
-                GPR::R13
-            }
-        } else {
-            GPR::R14
-        };
-        self.assembler.emit_push(Size::S64, Location::GPR(value))?;
-        self.assembler
-            .emit_mov(Size::S32, cmp, Location::GPR(compare))?;
-        self.assembler
-            .emit_mov(Size::S32, new, Location::GPR(value))?;
-
         self.memory_op(
             target,
             memarg,
@@ -4385,16 +4460,9 @@ impl Machine for MachineX86_64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                this.assembler.emit_lock_cmpxchg(
-                    Size::S8,
-                    Location::GPR(value),
-                    Location::Memory(addr, 0),
-                )?;
-                this.assembler
-                    .emit_movzx(Size::S8, Location::GPR(compare), Size::S32, ret)
+                this.emit_relaxed_atomic_cmpxchg(Size::S8, Size::S32, ret, addr, new, cmp, compare)
             },
         )?;
-        self.assembler.emit_pop(Size::S64, Location::GPR(value))?;
         self.release_gpr(compare);
         Ok(())
     }
@@ -4413,21 +4481,6 @@ impl Machine for MachineX86_64 {
         unaligned_atomic: Label,
     ) -> Result<(), CompileError> {
         let compare = self.reserve_unused_temp_gpr(GPR::RAX);
-        let value = if cmp == Location::GPR(GPR::R14) {
-            if new == Location::GPR(GPR::R13) {
-                GPR::R12
-            } else {
-                GPR::R13
-            }
-        } else {
-            GPR::R14
-        };
-        self.assembler.emit_push(Size::S64, Location::GPR(value))?;
-        self.assembler
-            .emit_mov(Size::S32, cmp, Location::GPR(compare))?;
-        self.assembler
-            .emit_mov(Size::S32, new, Location::GPR(value))?;
-
         self.memory_op(
             target,
             memarg,
@@ -4439,16 +4492,9 @@ impl Machine for MachineX86_64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                this.assembler.emit_lock_cmpxchg(
-                    Size::S16,
-                    Location::GPR(value),
-                    Location::Memory(addr, 0),
-                )?;
-                this.assembler
-                    .emit_movzx(Size::S16, Location::GPR(compare), Size::S32, ret)
+                this.emit_relaxed_atomic_cmpxchg(Size::S16, Size::S32, ret, addr, new, cmp, compare)
             },
         )?;
-        self.assembler.emit_pop(Size::S64, Location::GPR(value))?;
         self.release_gpr(compare);
         Ok(())
     }
@@ -5531,7 +5577,7 @@ impl Machine for MachineX86_64 {
             target_addr,
             memarg,
             true,
-            2,
+            4,
             need_check,
             imported_memories,
             offset,
@@ -5614,6 +5660,14 @@ impl Machine for MachineX86_64 {
                 )
             },
         )?;
+        // The atomic instruction only fills the low byte, so explicitly zero-extend it.
+        self.move_location_extend(
+            Size::S8,
+            false,
+            Location::GPR(value),
+            Size::S64,
+            Location::GPR(value),
+        )?;
         self.move_location(Size::S64, Location::GPR(value), ret)?;
         self.release_gpr(value);
         Ok(())
@@ -5653,6 +5707,14 @@ impl Machine for MachineX86_64 {
                 )
             },
         )?;
+        // The atomic instruction only fills the low word, so explicitly zero-extend it.
+        self.move_location_extend(
+            Size::S16,
+            false,
+            Location::GPR(value),
+            Size::S64,
+            Location::GPR(value),
+        )?;
         self.move_location(Size::S64, Location::GPR(value), ret)?;
         self.release_gpr(value);
         Ok(())
@@ -5691,6 +5753,14 @@ impl Machine for MachineX86_64 {
                     Location::Memory(addr, 0),
                 )
             },
+        )?;
+        // Explicitly zero-extend the narrow atomic result to the i64 result type.
+        self.move_location_extend(
+            Size::S32,
+            false,
+            Location::GPR(value),
+            Size::S64,
+            Location::GPR(value),
         )?;
         self.move_location(Size::S64, Location::GPR(value), ret)?;
         self.release_gpr(value);
@@ -5770,6 +5840,14 @@ impl Machine for MachineX86_64 {
                 )
             },
         )?;
+        // The atomic instruction only fills the low byte, so explicitly zero-extend it.
+        self.move_location_extend(
+            Size::S8,
+            false,
+            Location::GPR(value),
+            Size::S64,
+            Location::GPR(value),
+        )?;
         self.move_location(Size::S64, Location::GPR(value), ret)?;
         self.release_gpr(value);
         Ok(())
@@ -5809,6 +5887,14 @@ impl Machine for MachineX86_64 {
                 )
             },
         )?;
+        // The atomic instruction only fills the low word, so explicitly zero-extend it.
+        self.move_location_extend(
+            Size::S16,
+            false,
+            Location::GPR(value),
+            Size::S64,
+            Location::GPR(value),
+        )?;
         self.move_location(Size::S64, Location::GPR(value), ret)?;
         self.release_gpr(value);
         Ok(())
@@ -5847,6 +5933,14 @@ impl Machine for MachineX86_64 {
                     Location::Memory(addr, 0),
                 )
             },
+        )?;
+        // Explicitly zero-extend the narrow atomic result to the i64 result type.
+        self.move_location_extend(
+            Size::S32,
+            false,
+            Location::GPR(value),
+            Size::S64,
+            Location::GPR(value),
         )?;
         self.move_location(Size::S64, Location::GPR(value), ret)?;
         self.release_gpr(value);
@@ -6297,6 +6391,14 @@ impl Machine for MachineX86_64 {
                     .emit_xchg(Size::S8, Location::GPR(value), Location::Memory(addr, 0))
             },
         )?;
+        // The atomic instruction only fills the low byte, so explicitly zero-extend it.
+        self.move_location_extend(
+            Size::S8,
+            false,
+            Location::GPR(value),
+            Size::S64,
+            Location::GPR(value),
+        )?;
         self.move_location(Size::S64, Location::GPR(value), ret)?;
         self.release_gpr(value);
         Ok(())
@@ -6333,6 +6435,14 @@ impl Machine for MachineX86_64 {
                 this.assembler
                     .emit_xchg(Size::S16, Location::GPR(value), Location::Memory(addr, 0))
             },
+        )?;
+        // The atomic instruction only fills the low word, so explicitly zero-extend it.
+        self.move_location_extend(
+            Size::S16,
+            false,
+            Location::GPR(value),
+            Size::S64,
+            Location::GPR(value),
         )?;
         self.move_location(Size::S64, Location::GPR(value), ret)?;
         self.release_gpr(value);
@@ -6371,6 +6481,14 @@ impl Machine for MachineX86_64 {
                     .emit_xchg(Size::S32, Location::GPR(value), Location::Memory(addr, 0))
             },
         )?;
+        // Explicitly zero-extend the narrow atomic result to the i64 result type.
+        self.move_location_extend(
+            Size::S32,
+            false,
+            Location::GPR(value),
+            Size::S64,
+            Location::GPR(value),
+        )?;
         self.move_location(Size::S64, Location::GPR(value), ret)?;
         self.release_gpr(value);
         Ok(())
@@ -6390,21 +6508,6 @@ impl Machine for MachineX86_64 {
         unaligned_atomic: Label,
     ) -> Result<(), CompileError> {
         let compare = self.reserve_unused_temp_gpr(GPR::RAX);
-        let value = if cmp == Location::GPR(GPR::R14) {
-            if new == Location::GPR(GPR::R13) {
-                GPR::R12
-            } else {
-                GPR::R13
-            }
-        } else {
-            GPR::R14
-        };
-        self.assembler.emit_push(Size::S64, Location::GPR(value))?;
-        self.assembler
-            .emit_mov(Size::S64, cmp, Location::GPR(compare))?;
-        self.assembler
-            .emit_mov(Size::S64, new, Location::GPR(value))?;
-
         self.memory_op(
             target,
             memarg,
@@ -6416,16 +6519,9 @@ impl Machine for MachineX86_64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                this.assembler.emit_lock_cmpxchg(
-                    Size::S64,
-                    Location::GPR(value),
-                    Location::Memory(addr, 0),
-                )?;
-                this.assembler
-                    .emit_mov(Size::S64, Location::GPR(compare), ret)
+                this.emit_relaxed_atomic_cmpxchg(Size::S64, Size::S64, ret, addr, new, cmp, compare)
             },
         )?;
-        self.assembler.emit_pop(Size::S64, Location::GPR(value))?;
         self.release_gpr(compare);
         Ok(())
     }
@@ -6444,21 +6540,6 @@ impl Machine for MachineX86_64 {
         unaligned_atomic: Label,
     ) -> Result<(), CompileError> {
         let compare = self.reserve_unused_temp_gpr(GPR::RAX);
-        let value = if cmp == Location::GPR(GPR::R14) {
-            if new == Location::GPR(GPR::R13) {
-                GPR::R12
-            } else {
-                GPR::R13
-            }
-        } else {
-            GPR::R14
-        };
-        self.assembler.emit_push(Size::S64, Location::GPR(value))?;
-        self.assembler
-            .emit_mov(Size::S64, cmp, Location::GPR(compare))?;
-        self.assembler
-            .emit_mov(Size::S64, new, Location::GPR(value))?;
-
         self.memory_op(
             target,
             memarg,
@@ -6470,16 +6551,9 @@ impl Machine for MachineX86_64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                this.assembler.emit_lock_cmpxchg(
-                    Size::S8,
-                    Location::GPR(value),
-                    Location::Memory(addr, 0),
-                )?;
-                this.assembler
-                    .emit_movzx(Size::S8, Location::GPR(compare), Size::S64, ret)
+                this.emit_relaxed_atomic_cmpxchg(Size::S8, Size::S64, ret, addr, new, cmp, compare)
             },
         )?;
-        self.assembler.emit_pop(Size::S64, Location::GPR(value))?;
         self.release_gpr(compare);
         Ok(())
     }
@@ -6498,21 +6572,6 @@ impl Machine for MachineX86_64 {
         unaligned_atomic: Label,
     ) -> Result<(), CompileError> {
         let compare = self.reserve_unused_temp_gpr(GPR::RAX);
-        let value = if cmp == Location::GPR(GPR::R14) {
-            if new == Location::GPR(GPR::R13) {
-                GPR::R12
-            } else {
-                GPR::R13
-            }
-        } else {
-            GPR::R14
-        };
-        self.assembler.emit_push(Size::S64, Location::GPR(value))?;
-        self.assembler
-            .emit_mov(Size::S64, cmp, Location::GPR(compare))?;
-        self.assembler
-            .emit_mov(Size::S64, new, Location::GPR(value))?;
-
         self.memory_op(
             target,
             memarg,
@@ -6524,16 +6583,9 @@ impl Machine for MachineX86_64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                this.assembler.emit_lock_cmpxchg(
-                    Size::S16,
-                    Location::GPR(value),
-                    Location::Memory(addr, 0),
-                )?;
-                this.assembler
-                    .emit_movzx(Size::S16, Location::GPR(compare), Size::S64, ret)
+                this.emit_relaxed_atomic_cmpxchg(Size::S16, Size::S64, ret, addr, new, cmp, compare)
             },
         )?;
-        self.assembler.emit_pop(Size::S64, Location::GPR(value))?;
         self.release_gpr(compare);
         Ok(())
     }
@@ -6552,21 +6604,6 @@ impl Machine for MachineX86_64 {
         unaligned_atomic: Label,
     ) -> Result<(), CompileError> {
         let compare = self.reserve_unused_temp_gpr(GPR::RAX);
-        let value = if cmp == Location::GPR(GPR::R14) {
-            if new == Location::GPR(GPR::R13) {
-                GPR::R12
-            } else {
-                GPR::R13
-            }
-        } else {
-            GPR::R14
-        };
-        self.assembler.emit_push(Size::S64, Location::GPR(value))?;
-        self.assembler
-            .emit_mov(Size::S64, cmp, Location::GPR(compare))?;
-        self.assembler
-            .emit_mov(Size::S64, new, Location::GPR(value))?;
-
         self.memory_op(
             target,
             memarg,
@@ -6578,16 +6615,9 @@ impl Machine for MachineX86_64 {
             heap_access_oob,
             unaligned_atomic,
             |this, addr| {
-                this.assembler.emit_lock_cmpxchg(
-                    Size::S32,
-                    Location::GPR(value),
-                    Location::Memory(addr, 0),
-                )?;
-                this.assembler
-                    .emit_mov(Size::S32, Location::GPR(compare), ret)
+                this.emit_relaxed_atomic_cmpxchg(Size::S32, Size::S64, ret, addr, new, cmp, compare)
             },
         )?;
-        self.assembler.emit_pop(Size::S64, Location::GPR(value))?;
         self.release_gpr(compare);
         Ok(())
     }
@@ -7211,9 +7241,15 @@ impl Machine for MachineX86_64 {
             }
         };
 
-        let tmp_xmm1 = XMM::XMM8;
-        let tmp_xmm2 = XMM::XMM9;
-        let tmp_xmm3 = XMM::XMM10;
+        let tmp_xmm1 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
+        let tmp_xmm2 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
+        let tmp_xmm3 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
 
         self.move_location(Size::S64, Location::SIMD(src1), Location::GPR(tmpg1))?;
         self.move_location(Size::S64, Location::SIMD(src2), Location::GPR(tmpg2))?;
@@ -7263,6 +7299,9 @@ impl Machine for MachineX86_64 {
             }
         }
 
+        self.release_simd(tmp_xmm3);
+        self.release_simd(tmp_xmm2);
+        self.release_simd(tmp_xmm1);
         self.release_gpr(tmpg2);
         self.release_gpr(tmpg1);
         self.release_simd(tmp2);
@@ -7331,9 +7370,15 @@ impl Machine for MachineX86_64 {
             }
         };
 
-        let tmp_xmm1 = XMM::XMM8;
-        let tmp_xmm2 = XMM::XMM9;
-        let tmp_xmm3 = XMM::XMM10;
+        let tmp_xmm1 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
+        let tmp_xmm2 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
+        let tmp_xmm3 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
 
         self.move_location(Size::S64, Location::SIMD(src1), Location::GPR(tmpg1))?;
         self.move_location(Size::S64, Location::SIMD(src2), Location::GPR(tmpg2))?;
@@ -7378,6 +7423,9 @@ impl Machine for MachineX86_64 {
             }
         }
 
+        self.release_simd(tmp_xmm3);
+        self.release_simd(tmp_xmm2);
+        self.release_simd(tmp_xmm1);
         self.release_gpr(tmpg2);
         self.release_gpr(tmpg1);
         self.release_simd(tmp2);
@@ -7613,9 +7661,15 @@ impl Machine for MachineX86_64 {
             }
         };
 
-        let tmp_xmm1 = XMM::XMM8;
-        let tmp_xmm2 = XMM::XMM9;
-        let tmp_xmm3 = XMM::XMM10;
+        let tmp_xmm1 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
+        let tmp_xmm2 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
+        let tmp_xmm3 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
 
         self.move_location(Size::S32, Location::SIMD(src1), Location::GPR(tmpg1))?;
         self.move_location(Size::S32, Location::SIMD(src2), Location::GPR(tmpg2))?;
@@ -7665,6 +7719,9 @@ impl Machine for MachineX86_64 {
             }
         }
 
+        self.release_simd(tmp_xmm3);
+        self.release_simd(tmp_xmm2);
+        self.release_simd(tmp_xmm1);
         self.release_gpr(tmpg2);
         self.release_gpr(tmpg1);
         self.release_simd(tmp2);
@@ -7733,9 +7790,15 @@ impl Machine for MachineX86_64 {
             }
         };
 
-        let tmp_xmm1 = XMM::XMM8;
-        let tmp_xmm2 = XMM::XMM9;
-        let tmp_xmm3 = XMM::XMM10;
+        let tmp_xmm1 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
+        let tmp_xmm2 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
+        let tmp_xmm3 = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp simd".to_owned())
+        })?;
 
         self.move_location(Size::S32, Location::SIMD(src1), Location::GPR(tmpg1))?;
         self.move_location(Size::S32, Location::SIMD(src2), Location::GPR(tmpg2))?;
@@ -7780,6 +7843,9 @@ impl Machine for MachineX86_64 {
             }
         }
 
+        self.release_simd(tmp_xmm3);
+        self.release_simd(tmp_xmm2);
+        self.release_simd(tmp_xmm1);
         self.release_gpr(tmpg2);
         self.release_gpr(tmpg1);
         self.release_simd(tmp2);
@@ -7843,7 +7909,8 @@ impl Machine for MachineX86_64 {
             .saturating_sub(X86_64_RETURN_VALUE_REGISTERS.len());
 
         // Stack slots are not shared in between function params and return values.
-        let mut stack_offset = 8 * (stack_params + stack_return_slots) as u32;
+        let mut stack_offset = u32::try_from(8 * (stack_params + stack_return_slots))
+            .map_err(|_| CompileError::Codegen("Too many param/return values".to_string()))?;
 
         // Align to 16 bytes. We push two 8-byte registers below, so here we need to ensure stack_offset % 16 == 8.
         if stack_offset % 16 != 8 {
@@ -7855,11 +7922,7 @@ impl Machine for MachineX86_64 {
         a.emit_push(Size::S64, Location::GPR(GPR::R14))?;
 
         // Prepare stack space.
-        a.emit_sub(
-            Size::S64,
-            Location::Imm32(stack_offset),
-            Location::GPR(GPR::RSP),
-        )?;
+        allocate_stack_with_probe(&mut a, &mut output_reporter, stack_offset)?;
 
         // Arguments
         a.emit_mov(
@@ -7961,20 +8024,18 @@ impl Machine for MachineX86_64 {
         let mut a = AssemblerX64::new(0, None)?;
         let mut output_reporter = ChunkedOutputReporter::new(progress_callback);
 
-        // Allocate argument array.
-        let stack_offset: usize = 16 * std::cmp::max(sig.params().len(), sig.results().len()) + 8; // 16 bytes each + 8 bytes sysv call padding
-        a.emit_sub(
-            Size::S64,
-            Location::Imm32(stack_offset as _),
-            Location::GPR(GPR::RSP),
-        )?;
+        // 16 bytes per value plus 8 bytes of SysV call padding.
+        let stack_offset =
+            u32::try_from(16 * std::cmp::max(sig.params().len(), sig.results().len()) + 8)
+                .map_err(|_| CompileError::Codegen("Too many param/return values".to_string()))?;
+        allocate_stack_with_probe(&mut a, &mut output_reporter, stack_offset)?;
 
         // Copy arguments.
         if !sig.params().is_empty() {
             let mut argalloc = ArgumentRegisterAllocator::default();
             argalloc.next(Type::I64, calling_convention).unwrap(); // skip VMContext
 
-            let mut stack_param_count: usize = 0;
+            let mut stack_param_count: u32 = 0;
 
             for (i, ty) in sig.params().iter().enumerate() {
                 let source_loc = match argalloc.next(*ty, calling_convention)? {
@@ -8037,7 +8098,7 @@ impl Machine for MachineX86_64 {
         // Release values array.
         a.emit_add(
             Size::S64,
-            Location::Imm32((stack_offset) as _),
+            Location::Imm32(stack_offset),
             Location::GPR(GPR::RSP),
         )?;
 
@@ -8501,6 +8562,12 @@ mod test {
         op(
             machine,
             Location::SIMD(XMM::XMM0),
+            Location::SIMD(XMM::XMM0),
+            Location::SIMD(XMM::XMM0),
+        )?;
+        op(
+            machine,
+            Location::SIMD(XMM::XMM2),
             Location::SIMD(XMM::XMM0),
             Location::SIMD(XMM::XMM0),
         )?;

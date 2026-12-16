@@ -63,8 +63,8 @@ pub struct WasmFeatures {
     #[clap(long = "enable-multi-memory")]
     pub _multi_memory: bool,
 
-    /// Enable support for the memory64 proposal.
-    #[clap(long = "enable-memory64")]
+    /// Unsupported feature.
+    #[clap(long = "enable-memory64", hide = true)]
     pub memory64: bool,
 
     /// Enable support for the exceptions proposal.
@@ -145,7 +145,7 @@ pub struct RuntimeOptions {
 
     /// Enable compiler internal verification.
     ///
-    /// Available for Cranelift, LLVM and Singlepass.
+    /// Available for Cranelift (enabled always for LLVM).
     #[clap(long)]
     enable_verifier: bool,
 
@@ -165,6 +165,11 @@ pub struct RuntimeOptions {
     #[cfg(feature = "llvm")]
     #[clap(long, hide = true)]
     _enable_pass_params_opt: bool,
+
+    /// For the LLVM compiler, disable passing the pointer to the first memory as a hidden argument.
+    #[cfg(feature = "llvm")]
+    #[clap(long)]
+    disable_m0_pass_param_opt: bool,
 
     /// Sets the number of threads used to compile the input module(s).
     #[clap(long, alias = "llvm-num-threads")]
@@ -217,9 +222,9 @@ impl FromStr for Profiler {
 }
 
 impl RuntimeOptions {
-    fn validate_profiler(&self) -> Result<()> {
-        if self.experimental_artifact && !cfg!(target_os = "linux") {
-            bail!("--experimental-artifact is only supported on Linux");
+    fn validate_options(&self) -> Result<()> {
+        if self.experimental_artifact && !cfg!(any(target_os = "linux", target_os = "macos")) {
+            bail!("--experimental-artifact is only supported on Linux and macOS");
         }
         if !self.experimental_artifact {
             match self.profiler {
@@ -231,6 +236,9 @@ impl RuntimeOptions {
                 }
                 _ => {}
             }
+        }
+        if self.features.memory64 {
+            bail!("--enable-memory64 is unsupported");
         }
         Ok(())
     }
@@ -402,9 +410,6 @@ impl RuntimeOptions {
         if self.features.module_linking {
             features.module_linking(true);
         }
-        if self.features.memory64 {
-            features.memory64(true);
-        }
         if self.features.exceptions {
             features.exceptions(true);
         }
@@ -434,7 +439,7 @@ impl RuntimeOptions {
         &self,
         rt: &BackendType,
     ) -> Result<Box<dyn CompilerConfig>> {
-        self.validate_profiler()?;
+        self.validate_options()?;
         let compiler_config: Box<dyn CompilerConfig> = match rt {
             BackendType::Headless => bail!("The headless engine can't be chosen"),
             #[cfg(feature = "singlepass")]
@@ -442,9 +447,6 @@ impl RuntimeOptions {
                 let mut config = wasmer_compiler_singlepass::Singlepass::new();
                 if self.enable_experimental_unaligned_memory_accesses {
                     config.allow_experimental_unaligned_memory_accesses(true);
-                }
-                if self.enable_verifier {
-                    config.enable_verifier();
                 }
                 if self.enable_nan_canonicalization {
                     config.canonicalize_nans(true);
@@ -502,6 +504,9 @@ impl RuntimeOptions {
                 use wasmer_compiler_llvm::LLVMCallbacks;
                 use wasmer_types::entity::EntityRef;
                 let mut config = LLVM::new();
+                if self.disable_m0_pass_param_opt {
+                    config.enable_m0_pass_param(false);
+                }
                 if !self.disable_non_volatile_memops {
                     config.enable_non_volatile_memops();
                 }
@@ -515,9 +520,6 @@ impl RuntimeOptions {
                     debug_dir.push("llvm");
                     config.callbacks(Some(LLVMCallbacks::new(debug_dir)?));
                     config.verbose_asm(true);
-                }
-                if self.enable_verifier {
-                    config.enable_verifier();
                 }
                 if self.enable_nan_canonicalization {
                     config.canonicalize_nans(true);
@@ -590,7 +592,7 @@ impl BackendType {
     /// We enable every feature the engine supports, since the same engine may later be used
     /// with a module that requires more features than the one used during engine detection.
     pub fn get_engine(&self, target: &Target, runtime_opts: &RuntimeOptions) -> Result<Engine> {
-        runtime_opts.validate_profiler()?;
+        runtime_opts.validate_options()?;
         match self {
             #[cfg(feature = "singlepass")]
             Self::Singlepass => {
@@ -602,9 +604,6 @@ impl BackendType {
                     config.allow_experimental_unaligned_memory_accesses(true);
                 }
                 let supported_features = config.supported_features_for_target(target);
-                if runtime_opts.enable_verifier {
-                    config.enable_verifier();
-                }
                 if runtime_opts.enable_nan_canonicalization {
                     config.canonicalize_nans(true);
                 }
@@ -676,6 +675,9 @@ impl BackendType {
                 use wasmer_types::entity::EntityRef;
 
                 let mut config = wasmer_compiler_llvm::LLVM::new();
+                if runtime_opts.disable_m0_pass_param_opt {
+                    config.enable_m0_pass_param(false);
+                }
                 if runtime_opts.experimental_artifact {
                     config.experimental_artifact(true);
                 }
@@ -689,9 +691,6 @@ impl BackendType {
                     debug_dir.push("llvm");
                     config.callbacks(Some(LLVMCallbacks::new(debug_dir)?));
                     config.verbose_asm(true);
-                }
-                if runtime_opts.enable_verifier {
-                    config.enable_verifier();
                 }
                 if runtime_opts.enable_nan_canonicalization {
                     config.canonicalize_nans(true);

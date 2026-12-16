@@ -3,6 +3,7 @@ use crate::config::OptimizationStyle;
 use crate::object_file::CompiledFunction;
 use crate::translator::FuncTrampoline;
 use crate::translator::FuncTranslator;
+use crate::translator::enable_m0_optimization;
 use itertools::Itertools;
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
@@ -31,6 +32,7 @@ use wasmer_compiler::{
     translate_function_buckets,
 };
 use wasmer_types::ExportIndex;
+use wasmer_types::MemoryIndex;
 use wasmer_types::entity::{EntityRef, PrimaryMap};
 use wasmer_types::target::Target;
 use wasmer_types::{
@@ -38,6 +40,7 @@ use wasmer_types::{
     SignatureIndex,
 };
 use wasmer_vm::LibCall;
+use wasmer_vm::MemoryStyle;
 
 /// A compiler that compiles a WebAssembly module with LLVM, translating the Wasm to LLVM IR,
 /// optimizing it and then translating to assembly.
@@ -207,6 +210,9 @@ impl Compiler for LLVMCompiler {
         if self.config.enable_readonly_funcref_table {
             components.push(Component::ReadonlyFuncrefTable);
         }
+        if self.config.enable_m0 {
+            components.push(Component::EnableM0);
+        }
 
         components
             .into_iter()
@@ -229,6 +235,10 @@ impl Compiler for LLVMCompiler {
         &self.config.middlewares
     }
 
+    fn m0_pass_param_enabled(&self, memory_styles: &PrimaryMap<MemoryIndex, MemoryStyle>) -> bool {
+        enable_m0_optimization(&self.config, memory_styles)
+    }
+
     fn enable_readonly_funcref_table(&self) -> bool {
         self.config.enable_readonly_funcref_table
     }
@@ -244,6 +254,10 @@ impl Compiler for LLVMCompiler {
         function_body_inputs: PrimaryMap<LocalFunctionIndex, FunctionBodyData<'_>>,
         progress_callback: Option<&CompilationProgressCallback>,
     ) -> Result<Compilation, CompileError> {
+        wasmer_compiler::validate_module_fixed_table_size(
+            &compile_info.module,
+            self.config.max_table_elements,
+        )?;
         let function_max_stack_usage = function_body_inputs.iter().map(|_| None).collect();
         let binary_format = self.config.target_binary_format(target);
 
@@ -457,6 +471,7 @@ impl Compiler for LLVMCompiler {
                 target,
                 compile_info_blob,
                 CompiledObjects {
+                    emit_trap_offsets: false,
                     object_files,
                     import_trampoline_object_files: Vec::new(),
                     trampoline_object_files: trampolines_objects,
@@ -636,6 +651,7 @@ impl Compiler for LLVMCompiler {
         }
     }
 
+    /// Add suggested optimizations to this compiler.
     fn with_opts(
         &mut self,
         _suggested_compiler_opts: &wasmer_types::target::UserCompilerOptimizations,

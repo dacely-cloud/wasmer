@@ -3,14 +3,17 @@ use crate::journal::{DynJournal, JournalEffector, SnapshotTrigger};
 use crate::{
     Runtime, VirtualTaskManager, WasiControlPlane, WasiEnvBuilder, WasiError, WasiFunctionEnv,
     WasiResult, WasiRuntimeError, WasiStateCreationError, WasiThreadError, WasiVFork,
-    bin_factory::{BinFactory, BinaryPackage, BinaryPackageCommand},
+    bin_factory::{BinFactory, BinaryPackage, BinaryPackageCommand, CommandBinaryPackage},
     capabilities::Capabilities,
     fs::{WasiFsRoot, WasiInodes},
     import_object_for_all_wasi_versions,
-    os::task::{
-        control_plane::ControlPlaneError,
-        process::{WasiProcess, WasiProcessId},
-        thread::{WasiMemoryLayout, WasiThread, WasiThreadHandle, WasiThreadId},
+    os::{
+        TtyBridge,
+        task::{
+            control_plane::ControlPlaneError,
+            process::{WasiProcess, WasiProcessId},
+            thread::{WasiMemoryLayout, WasiThread, WasiThreadHandle, WasiThreadId},
+        },
     },
     state::PreparedInstanceGroupData,
     syscalls::platform_clock_time_get,
@@ -18,7 +21,7 @@ use crate::{
 use futures::future::BoxFuture;
 use rand::RngExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Deref,
     path::{Path, PathBuf},
     str,
@@ -30,7 +33,10 @@ use virtual_mio::block_on;
 use virtual_net::DynVirtualNetworking;
 use wasmer::{
     AsStoreMut, AsStoreRef, ExportError, FunctionEnvMut, Instance, Memory, MemoryType, MemoryView,
-    Module,
+    Module, StoreMut,
+};
+use wasmer_asyncify::{
+    AsyncifyCallWrapper, AsyncifyEnv, AsyncifyFunction, OnCalledAction, OnCalledHandler,
 };
 use wasmer_config::package::PackageSource;
 use wasmer_types::ModuleHash;
@@ -42,7 +48,28 @@ use wasmer_wasix_types::{
 use webc::metadata::annotations::Wasi;
 
 pub use super::handles::*;
-use super::{Linker, WasiState, context_switching::ContextSwitchingEnvironment, conv_env_vars};
+use super::{Linker, WasiState, context_switching::ContextSwitchingEnvironment};
+
+fn add_command_env_defaults(environment: &mut Vec<Vec<u8>>, defaults: Vec<String>) {
+    let mut names = environment
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .iter()
+                .position(|byte| *byte == b'=')
+                .map(|separator| entry[..separator].to_vec())
+        })
+        .collect::<HashSet<_>>();
+
+    for default in defaults {
+        let Some((key, value)) = default.split_once('=') else {
+            continue;
+        };
+        if names.insert(key.as_bytes().to_vec()) {
+            environment.push([key.as_bytes(), b"=", value.as_bytes()].concat());
+        }
+    }
+}
 
 async fn write_readonly_buffer_to_fs(
     fs: &WasiFsRoot,
@@ -75,6 +102,7 @@ async fn write_readonly_buffer_to_fs(
 pub struct WasiEnvInit {
     pub(crate) state: WasiState,
     pub runtime: Arc<dyn Runtime + Send + Sync>,
+    pub tty: Option<Arc<dyn TtyBridge + Send + Sync>>,
     pub webc_dependencies: Vec<BinaryPackage>,
     pub mapped_commands: HashMap<String, PathBuf>,
     pub bin_factory: BinFactory,
@@ -132,6 +160,7 @@ impl WasiEnvInit {
                 preopen: self.state.preopen.clone(),
             },
             runtime: self.runtime.clone(),
+            tty: self.tty.clone(),
             webc_dependencies: self.webc_dependencies.clone(),
             mapped_commands: self.mapped_commands.clone(),
             bin_factory: self.bin_factory.clone(),
@@ -175,6 +204,8 @@ pub struct WasiEnv {
     pub owned_handles: Vec<WasiThreadHandle>,
     /// Implementation of the WASI runtime.
     pub runtime: Arc<dyn Runtime + Send + Sync + 'static>,
+    /// Terminal state scoped to this process tree, overriding the runtime default.
+    pub tty: Option<Arc<dyn TtyBridge + Send + Sync + 'static>>,
 
     pub capabilities: Capabilities,
 
@@ -212,6 +243,12 @@ pub struct WasiEnv {
     ///
     /// Should probably only be set by [`ContextSwitchingContext::run_main_context`]
     pub(crate) context_switching_environment: Option<ContextSwitchingEnvironment>,
+
+    /// Callback left by a syscall that started an asyncify unwind, run by
+    /// [`AsyncifyCallWrapper`] once the stack has unwound to the host.
+    ///
+    /// It belongs to the call in flight on this store, so it is never cloned.
+    pub(crate) on_called: Option<OnCalledHandler>,
 }
 
 impl std::fmt::Debug for WasiEnv {
@@ -234,6 +271,7 @@ impl Clone for WasiEnv {
             inner: Default::default(),
             owned_handles: self.owned_handles.clone(),
             runtime: self.runtime.clone(),
+            tty: self.tty.clone(),
             capabilities: self.capabilities.clone(),
             enable_deep_sleep: self.enable_deep_sleep,
             enable_journal: self.enable_journal,
@@ -242,7 +280,14 @@ impl Clone for WasiEnv {
             skip_stdio_during_bootstrap: self.skip_stdio_during_bootstrap,
             disable_fs_cleanup: self.disable_fs_cleanup,
             context_switching_environment: None,
+            on_called: None,
         }
+    }
+}
+
+impl AsyncifyEnv for WasiEnv {
+    fn take_on_called(&mut self) -> Option<OnCalledHandler> {
+        self.on_called.take()
     }
 }
 
@@ -276,6 +321,7 @@ impl WasiEnv {
             inner: Default::default(),
             owned_handles: Vec::new(),
             runtime: self.runtime.clone(),
+            tty: self.tty.clone(),
             capabilities: self.capabilities.clone(),
             enable_deep_sleep: self.enable_deep_sleep,
             enable_journal: self.enable_journal,
@@ -284,6 +330,7 @@ impl WasiEnv {
             skip_stdio_during_bootstrap: self.skip_stdio_during_bootstrap,
             disable_fs_cleanup: self.disable_fs_cleanup,
             context_switching_environment: None,
+            on_called: None,
         };
         Ok((new_env, handle))
     }
@@ -380,11 +427,7 @@ impl WasiEnv {
             .map(|handles| {
                 handles
                     .static_module_instance_handles()
-                    .map(|handles| {
-                        handles.asyncify_get_state.is_some()
-                            && handles.asyncify_start_rewind.is_some()
-                            && handles.asyncify_start_unwind.is_some()
-                    })
+                    .map(|handles| handles.asyncify.is_some())
                     .unwrap_or(false)
             })
             .unwrap_or(false)
@@ -442,10 +485,12 @@ impl WasiEnv {
                 .threading
                 .enable_exponential_cpu_backoff,
             runtime: init.runtime,
+            tty: init.tty,
             bin_factory: init.bin_factory,
             capabilities: init.capabilities,
             disable_fs_cleanup: false,
             context_switching_environment: None,
+            on_called: None,
         };
         env.owned_handles.push(thread);
 
@@ -632,7 +677,7 @@ impl WasiEnv {
 
         // If this module exports an _initialize function, run that first.
         if call_initialize && let Ok(initialize) = instance.exports.get_function("_initialize") {
-            let initialize_result = initialize.call(&mut store, &[]);
+            let initialize_result = initialize.call_asyncify(&mut store, &func_env.env, &[]);
             if let Err(err) = initialize_result {
                 func_env
                     .data(&store)
@@ -649,6 +694,11 @@ impl WasiEnv {
     /// Returns a copy of the current runtime implementation for this environment
     pub fn runtime(&self) -> &(dyn Runtime + Send + Sync) {
         self.runtime.deref()
+    }
+
+    /// Returns the process-tree terminal, falling back to the runtime default.
+    pub fn tty(&self) -> Option<&(dyn TtyBridge + Send + Sync)> {
+        self.tty.as_deref().or_else(|| self.runtime.tty())
     }
 
     /// Returns a copy of the current tasks implementation for this environment
@@ -820,7 +870,8 @@ impl WasiEnv {
                     ?signal,
                     "processing signal via handler",
                 );
-                if let Err(err) = handler.call(ctx, signal as i32) {
+                let mut asyncify = AsyncifyCallWrapper::new(ctx.as_ref());
+                if let Err(err) = handler.call_wrapped(ctx, &mut asyncify, signal as i32) {
                     match err.downcast::<WasiError>() {
                         Ok(wasi_err) => {
                             tracing::warn!(
@@ -928,6 +979,18 @@ impl WasiEnv {
     #[doc(hidden)]
     pub(crate) fn swap_inner(&mut self, other: &mut Self) {
         std::mem::swap(&mut self.inner, &mut other.inner);
+    }
+
+    /// Sets the callback that runs once the asyncify unwind this syscall
+    /// started reaches the host.
+    pub(crate) fn set_on_called<F>(&mut self, callback: F)
+    where
+        F: FnOnce(StoreMut<'_>) -> Result<OnCalledAction, Box<dyn std::error::Error + Send + Sync>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.on_called = Some(Box::new(callback));
     }
 
     /// Helper function to ensure the module isn't dynamically linked, needed since
@@ -1112,7 +1175,9 @@ impl WasiEnv {
     /// instance.
     ///
     /// The [`BinaryPackageCommand::atom()`][cmd-atom] will be saved to
-    /// `/bin/command`.
+    /// `/bin/<command>` and `/usr/bin/<command>`. Each path is registered with
+    /// the package independently, so a failure to write one does not affect
+    /// the other.
     ///
     /// This will also merge the package's mount manifest
     /// ([`BinaryPackage::package_mounts`][pkg-fs]) into the current filesystem.
@@ -1142,47 +1207,39 @@ impl WasiEnv {
             let _ = root_fs.create_dir(Path::new("/usr"));
             let _ = root_fs.create_dir(Path::new("/usr/bin"));
 
-            for command in &pkg.commands {
-                let path = format!("/bin/{}", command.name());
-                let path2 = format!("/usr/bin/{}", command.name());
-                let path = Path::new(path.as_str());
-                let path2 = Path::new(path2.as_str());
-
+            let package = Arc::new(pkg.clone());
+            for command in &package.commands {
                 let atom = command.atom();
+                let binary = CommandBinaryPackage {
+                    package: package.clone(),
+                    entrypoint_cmd: Some(command.name().to_string()),
+                };
 
-                if let Err(err) = write_readonly_buffer_to_fs(root_fs, path, &atom).await {
+                for directory in ["/bin", "/usr/bin"] {
+                    let path = format!("{directory}/{}", command.name());
+                    if let Err(err) =
+                        write_readonly_buffer_to_fs(root_fs, Path::new(&path), &atom).await
+                    {
+                        tracing::debug!(
+                            package=%pkg.id,
+                            command_name=command.name(),
+                            path,
+                            error=%err,
+                            "Failed to inject a command into the filesystem",
+                        );
+                        continue;
+                    }
+
+                    // Keep metadata for each installed path even if another
+                    // alias cannot be written (for example, below a mount).
+                    self.bin_factory.set_binary(&path, binary.clone());
                     tracing::debug!(
-                        "failed to add package [{}] command [{}] - {}",
-                        pkg.id,
-                        command.name(),
-                        err
+                        package=%pkg.id,
+                        command_name=command.name(),
+                        path,
+                        "Injected a command into the filesystem",
                     );
-                    continue;
                 }
-                if let Err(err) = write_readonly_buffer_to_fs(root_fs, path2, &atom).await {
-                    tracing::debug!(
-                        "failed to add package [{}] command [{}] - {}",
-                        pkg.id,
-                        command.name(),
-                        err
-                    );
-                    continue;
-                }
-
-                let mut package = pkg.clone();
-                package.entrypoint_cmd = Some(command.name().to_string());
-                let package_arc = Arc::new(package);
-                self.bin_factory
-                    .set_binary(path.to_string_lossy().as_ref(), &package_arc);
-                self.bin_factory
-                    .set_binary(path2.to_string_lossy().as_ref(), &package_arc);
-
-                tracing::debug!(
-                    package=%pkg.id,
-                    command_name=command.name(),
-                    path=%path.display(),
-                    "Injected a command into the filesystem",
-                );
             }
         }
 
@@ -1336,22 +1393,7 @@ impl WasiEnv {
         })) = cmd.metadata().wasi()
         {
             if let Some(env_vars) = env_vars {
-                let env_vars = env_vars
-                    .into_iter()
-                    .map(|env_var| {
-                        let (k, v) = env_var.split_once('=').unwrap();
-
-                        (k.to_string(), v.as_bytes().to_vec())
-                    })
-                    .collect::<Vec<_>>();
-
-                let env_vars = conv_env_vars(env_vars);
-
-                self.state
-                    .envs
-                    .lock()
-                    .unwrap()
-                    .extend_from_slice(env_vars.as_slice());
+                add_command_env_defaults(&mut self.state.envs.lock().unwrap(), env_vars);
             }
 
             if let Some(main_args) = main_args {
@@ -1365,5 +1407,119 @@ impl WasiEnv {
                 self.state.args.lock().unwrap()[0] = exec_name;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use once_cell::sync::OnceCell;
+    use shared_buffer::OwnedBuffer;
+    use virtual_fs::{RootFileSystemBuilder, TmpFileSystem};
+    use wasmer::Engine;
+    use wasmer_config::package::PackageId;
+
+    #[tokio::test]
+    async fn command_alias_registration_is_independent() {
+        let id = PackageId::new_named("test/command-args", "1.0.0".parse().unwrap());
+        let command = BinaryPackageCommand::new(
+            "pi".to_string(),
+            serde_json::from_value(serde_json::json!({
+                "runner": "wasi",
+                "annotations": { "wasi": {
+                    "atom": "pi", "main-args": ["/opt/pi/cli.js"]
+                } }
+            }))
+            .unwrap(),
+            OwnedBuffer::from(b"\0asm\x01\0\0\0".to_vec()),
+            ModuleHash::random(),
+            None,
+            id.clone(),
+            id.clone(),
+        );
+        let package = BinaryPackage {
+            id,
+            package_ids: vec![],
+            webc_version: webc::Version::V3,
+            when_cached: None,
+            entrypoint_cmd: Some("pi".to_string()),
+            hash: OnceCell::new(),
+            package_mounts: None,
+            commands: vec![command],
+            uses: vec![],
+            additional_host_mapped_directories: vec![],
+        };
+
+        // A mount below a command directory (`/usr/local/ssl`) must not stop
+        // installation; a mount *at* one hides that alias, which must then
+        // stay unregistered without affecting the other alias.
+        for (mount, available, unavailable) in [
+            ("/usr/local/ssl", &["/bin/pi", "/usr/bin/pi"][..], &[][..]),
+            ("/usr/bin", &["/bin/pi"][..], &["/usr/bin/pi"][..]),
+            ("/bin", &["/usr/bin/pi"][..], &["/bin/pi"][..]),
+        ] {
+            let env = WasiEnvBuilder::new("pi")
+                .arg("--provider")
+                .arg("openai")
+                .engine(Engine::default())
+                .fs(
+                    Arc::new(RootFileSystemBuilder::default().build_tmp_ext(&["/bin"]))
+                        as Arc<dyn FileSystem + Send + Sync>,
+                )
+                .build()
+                .unwrap();
+            let fs = &env.state.fs.root_fs;
+            fs.root()
+                .mount(Path::new(mount), Arc::new(TmpFileSystem::new()))
+                .unwrap();
+
+            env.use_package_async(&package).await.unwrap();
+            for path in unavailable {
+                assert!(fs.metadata(Path::new(path)).is_err(), "{path}");
+                assert!(
+                    env.bin_factory.get_binary(path, None).await.is_none(),
+                    "{path}"
+                );
+            }
+            let mut installed = Vec::new();
+            for path in available {
+                assert!(fs.metadata(Path::new(path)).unwrap().is_file(), "{path}");
+                installed.push(
+                    env.bin_factory
+                        .get_binary(path, None)
+                        .await
+                        .expect("a successfully installed alias must retain its package metadata"),
+                );
+            }
+            // `prepare_spawn` mutates the env's args, so apply it only once.
+            env.prepare_spawn(installed[0].get_entrypoint_command().unwrap());
+            assert_eq!(
+                *env.state.args.lock().unwrap(),
+                ["pi", "/opt/pi/cli.js", "--provider", "openai"]
+            );
+        }
+    }
+
+    #[test]
+    fn spawned_command_environment_is_default_only() {
+        let mut environment = vec![b"HOME=/workspace".to_vec(), b"PATH=/bin".to_vec()];
+
+        add_command_env_defaults(
+            &mut environment,
+            vec![
+                "HOME=/package".to_owned(),
+                "PREFIX=/".to_owned(),
+                "PREFIX=/duplicate".to_owned(),
+            ],
+        );
+
+        assert_eq!(
+            environment,
+            vec![
+                b"HOME=/workspace".to_vec(),
+                b"PATH=/bin".to_vec(),
+                b"PREFIX=/".to_vec(),
+            ]
+        );
     }
 }

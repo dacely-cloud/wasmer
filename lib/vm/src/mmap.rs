@@ -76,10 +76,16 @@ impl Mmap {
     /// recycled mapping would still be PROT_READ_EXECUTE when the next
     /// caller tried to write to it, faulting on the first store. See
     /// `lib/compiler/src/engine/code_memory.rs::publish`.
-    pub fn with_at_least(size: usize) -> Result<Self, String> {
+    pub fn with_at_least(size: usize, hint_huge_pages: bool) -> Result<Self, String> {
         let page_size = region::page::size();
         let rounded_size = size.next_multiple_of(page_size);
-        let mut m = Self::accessible_reserved(rounded_size, rounded_size, None, MmapType::Private)?;
+        let mut m = Self::accessible_reserved(
+            rounded_size,
+            rounded_size,
+            None,
+            MmapType::Private,
+            hint_huge_pages,
+        )?;
         #[cfg(target_os = "linux")]
         {
             m.poolable = false;
@@ -96,6 +102,7 @@ impl Mmap {
         mapping_size: usize,
         mut backing_file: Option<std::path::PathBuf>,
         memory_type: MmapType,
+        hint_huge_pages: bool,
     ) -> Result<Self, String> {
         use std::os::fd::IntoRawFd;
 
@@ -183,6 +190,10 @@ impl Mmap {
                 return Err(io::Error::last_os_error().to_string());
             }
 
+            if hint_huge_pages {
+                advise_huge_pages(ptr, mapping_size);
+            }
+
             Self {
                 ptr: ptr as usize,
                 total_size: mapping_size,
@@ -205,6 +216,10 @@ impl Mmap {
             };
             if ptr as isize == -1_isize {
                 return Err(io::Error::last_os_error().to_string());
+            }
+
+            if hint_huge_pages {
+                advise_huge_pages(ptr, mapping_size);
             }
 
             let mut result = Self {
@@ -234,6 +249,7 @@ impl Mmap {
         mapping_size: usize,
         _backing_file: Option<std::path::PathBuf>,
         _memory_type: MmapType,
+        _hint_huge_pages: bool,
     ) -> Result<Self, String> {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
@@ -439,11 +455,24 @@ impl Mmap {
         }
 
         let mut new =
-            Self::accessible_reserved(copy_size, self.total_size, None, MmapType::Private)?;
+            Self::accessible_reserved(copy_size, self.total_size, None, MmapType::Private, true)?;
         new.as_mut_slice_arbitrary(copy_size)
             .copy_from_slice(self.as_slice_arbitary(copy_size));
         Ok(new)
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn advise_huge_pages(ptr: *mut libc::c_void, len: usize) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // This is only a hint; allocation must still succeed if huge pages are unavailable.
+        let _ = libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
+    }
+
+    // The system call is unavailable on macOS system.
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ptr, len);
 }
 
 impl Drop for Mmap {

@@ -1,5 +1,8 @@
 //! This file is mainly to assure specific issues are working well
 
+#[cfg(feature = "llvm")]
+use std::{fs, path::Path};
+
 use anyhow::{Context, Result};
 use bytesize::ByteSize;
 use itertools::Itertools;
@@ -517,16 +520,7 @@ fn issue_4519_sdiv64_srem64_urem64(mut config: crate::Config) -> Result<()> {
 }
 
 #[compiler_test(issues)]
-/// Singlepass panics when encountering ref types.
-///
-/// Note: this one is specific to Singlepass, but we want to test in all
-/// available compilers.
-///
-/// Note: for now, we don't want to implement reference types, we just don't want singlepass to
-/// panic.
-///
-/// https://github.com/wasmerio/wasmer/issues/5309
-fn issue_5309_reftype_panic(mut config: crate::Config) -> Result<()> {
+fn issue_5309_reftype(mut config: crate::Config) -> Result<(), CompileError> {
     let wat = r#"
       (module
         (type $x1 (func (param funcref)))
@@ -536,8 +530,7 @@ fn issue_5309_reftype_panic(mut config: crate::Config) -> Result<()> {
     .to_string();
 
     let mut store = config.store();
-    let _ = Module::new(&store, wat);
-
+    Module::new(&store, wat)?;
     Ok(())
 }
 
@@ -696,6 +689,122 @@ fn issue_memory_atomic_notify_stack_offset(mut config: crate::Config) -> Result<
     Ok(())
 }
 
+#[compiler_test(issues)]
+fn atomic_cmpxchg(mut config: crate::Config) -> Result<()> {
+    let mut features = config.features.clone().unwrap_or_default();
+    features.threads(true);
+    config.set_features(features);
+
+    let mut store = config.store();
+    let wat = r#"
+    (module
+      (memory 1)
+      (global $g (mut i32) (i32.const 0))
+      (func (export "f") (param $addr i32) (param $exp i32) (param $new i32) (result i32)
+        (local $old i32)
+        (i32.store (i32.const 16) (i32.const 42))
+        (global.get $g) (global.get $g) (global.get $g) (global.get $g) ;; R8..R11 busy
+        (local.set $old
+          (i32.atomic.rmw.cmpxchg (local.get $addr) (local.get $exp) (local.get $new)))
+        drop drop drop drop
+        (i32.add (i32.mul (local.get $old) (i32.const 1000)) (i32.load (i32.const 16)))))
+    "#;
+
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let f: TypedFunction<(i32, i32, i32), i32> =
+        instance.exports.get_typed_function(&store, "f")?;
+
+    assert_eq!(f.call(&mut store, 0, 0, 7)?, 0_42);
+    assert_eq!(f.call(&mut store, 0, 0, 9)?, 7_042);
+    assert_eq!(f.call(&mut store, 0, 7, 11)?, 7_042);
+    assert_eq!(f.call(&mut store, 0, 11, 0)?, 11_042);
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn atomic_rmw_add_race(mut config: crate::Config) -> Result<()> {
+    const THREADS: i32 = 8;
+    const ITERS_PER_THREAD: i32 = 1_000_000;
+    const MEMORY_PAGES: usize = 64;
+    const MEMORY_SIZE: usize = MEMORY_PAGES * WASM_PAGE_SIZE;
+
+    let mut features = config.features.clone().unwrap_or_default();
+    features.threads(true);
+    config.set_features(features);
+
+    let wat = r#"
+    (module
+      (import "env" "memory" (memory 64 64 shared))
+      (func (export "add")
+        (local $i i32)
+        (local.set $i (i32.const 1000000))
+        (loop $add
+          (drop (i32.atomic.rmw.add (i32.const 1024) (i32.const 4)))
+          (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+          (br_if $add (local.get $i))))
+      (func (export "or_zero")
+        (local $i i32) (local $z i32)
+        (local.set $i (i32.const 10000000))
+        (loop $or
+          (drop (i32.atomic.rmw.or (i32.const 1024) (local.get $z)))
+          (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+          (br_if $or (local.get $i)))))
+    "#;
+
+    let mut store = config.store();
+    let memory = Memory::new(
+        &mut store,
+        MemoryType::new(MEMORY_PAGES as u32, Some(MEMORY_PAGES as u32), true),
+    )?;
+    let shared_memory = memory.as_shared(&store).context("memory is not shared")?;
+
+    std::thread::scope(|s| {
+        for export in std::iter::repeat_n("add", THREADS as usize)
+            .chain(std::iter::repeat_n("or_zero", THREADS as usize))
+        {
+            let config = config.clone();
+            let shared_memory = shared_memory.clone();
+            s.spawn(move || {
+                let result: Result<()> = (|| {
+                    let mut store = config.store();
+                    let module = Module::new(&store, wat)?;
+                    let memory = shared_memory.attach(&mut store);
+                    let imports = imports! {
+                        "env" => {
+                            "memory" => memory,
+                        }
+                    };
+                    let instance = Instance::new(&mut store, &module, &imports)?;
+                    let function = instance
+                        .exports
+                        .get_typed_function::<(), ()>(&store, export)?;
+                    function.call(&mut store)?;
+                    Ok(())
+                })();
+                result.unwrap();
+            });
+        }
+    });
+
+    let view = memory.view(&store);
+    let mut counter = [0; 4];
+    view.read(1024, &mut counter)?;
+    let good = i32::from_le_bytes(counter);
+    assert_eq!(good, THREADS * ITERS_PER_THREAD * 4);
+
+    let mut scan = vec![0; MEMORY_SIZE];
+    view.read(0, &mut scan)?;
+    // Skip place where we accumulated the value.
+    scan[1024..1028].fill(0);
+    // Check the rest of the memory is not accidentally modified.
+    let bad = scan.iter().filter(|byte| **byte != 0).count() as i32;
+    assert_eq!(bad, 0);
+
+    Ok(())
+}
+
 fn gen_wat_sum_function(arguments: usize) -> String {
     assert!(arguments > 0);
     let arg_types = std::iter::repeat_n("i64", arguments).collect_vec();
@@ -807,6 +916,117 @@ fn issue_5795_memory_reset_size(mut config: crate::Config) {
     assert_eq!(memory.grow(&mut store, 1).unwrap().0, 0);
 
     assert_eq!(memory.view(&store).size().0, 1);
+}
+
+#[compiler_test(issues)]
+fn issue_exnref_global(mut config: crate::Config) {
+    if config.compiler == crate::Compiler::Singlepass {
+        return;
+    }
+
+    let wasm_bytes = wat2wasm(
+        r#"
+(module
+  (global (mut exnref) ref.null exn)
+  (func (export "run")
+    (local exnref)
+    global.get 0
+    local.set 0))
+"#
+        .as_bytes(),
+    )
+    .unwrap();
+
+    let mut store = config.store();
+    let module = Module::new(&store, wasm_bytes).unwrap();
+    let instance = Instance::new(&mut store, &module, &imports! {}).unwrap();
+    instance
+        .exports
+        .get_function("run")
+        .unwrap()
+        .call(&mut store, &[])
+        .unwrap();
+}
+
+/// Exception payloads must use the VM's RawValue slots in both directions.
+#[compiler_test(issues)]
+fn issue_7036_exception_payload(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::Singlepass {
+        return Ok(());
+    }
+
+    // The VMExceptionRef is unsupported for V8
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    let cases = [
+        ("", "", vec![]),
+        ("f64", "(f64.const 121894)", vec![Value::F64(121894.0)]),
+        (
+            "f32 f64",
+            "(f32.const -1.5) (f64.const 121894)",
+            vec![Value::F32(-1.5), Value::F64(121894.0)],
+        ),
+        (
+            "f64 f32",
+            "(f64.const 121894) (f32.const -1.5)",
+            vec![Value::F64(121894.0), Value::F32(-1.5)],
+        ),
+        (
+            "i32 f64",
+            "(i32.const 7) (f64.const 121894)",
+            vec![Value::I32(7), Value::F64(121894.0)],
+        ),
+        (
+            "i64 i64",
+            "(i64.const 5) (i64.const 6)",
+            vec![Value::I64(5), Value::I64(6)],
+        ),
+        (
+            "f32 f32",
+            "(f32.const -1.5) (f32.const 2.5)",
+            vec![Value::F32(-1.5), Value::F32(2.5)],
+        ),
+        (
+            "i32 i32 i32 i32 i32",
+            "(i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4) (i32.const 5)",
+            (1..=5).map(Value::I32).collect(),
+        ),
+    ];
+
+    let mut store = config.store();
+    for (types, values, expected) in cases {
+        let wat = format!(
+            r#"(module
+                (tag $e (export "tag") (param {types}))
+                (func (export "throw")
+                    (throw $e {values}))
+                (func (export "catch") (param exnref) (result {types})
+                    (block $caught (result {types})
+                        (try_table (catch $e $caught)
+                            (throw_ref (local.get 0)))
+                        unreachable)))"#
+        );
+        let module = Module::new(&store, wat2wasm(wat.as_bytes())?)?;
+        let instance = Instance::new(&mut store, &module, &imports! {})?;
+        let error = instance
+            .exports
+            .get_function("throw")?
+            .call(&mut store, &[])
+            .expect_err("the function must throw");
+        let exception = error.to_exception().expect("expected a Wasm exception");
+        assert_eq!(exception.payload(&mut store), expected, "payload: {types}");
+
+        let tag: &Tag = instance.exports.get::<Tag>("tag")?;
+        let host_exception = Exception::new(&mut store, tag, &expected);
+        let catch = instance.exports.get_function("catch")?;
+        for exception in [exception, host_exception] {
+            let result = catch.call(&mut store, &[Value::ExceptionRef(Some(exception))])?;
+            assert_eq!(result.as_ref(), expected, "catch: {types}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -977,6 +1197,64 @@ fn issue_return_call_import(mut config: crate::Config) -> Result<()> {
         .call(&mut store, &[Value::I32(41)])?;
 
     assert_eq!(&*result, &[Value::I32(42)]);
+
+    Ok(())
+}
+
+#[cfg(feature = "llvm")]
+#[compiler_test(issues)]
+fn issue_return_call_import_without_m0(mut config: crate::Config) -> Result<()> {
+    if config.compiler != crate::Compiler::LLVM {
+        return Ok(());
+    }
+
+    let mut features = wasmer::sys::Features::new();
+    features.tail_call(true);
+    config.set_features(features);
+    let mut store = config.store();
+
+    let provider = Module::new(
+        &store,
+        r#"(module
+            (memory 1 1)
+            (data (i32.const 0) "\49\00\00\00")
+            (func (export "read") (param i32 i32) (result i32)
+                i32.const 0 i32.load local.get 0 i32.add))"#,
+    )?;
+    assert_eq!(
+        provider.info().m0_pass_param_enabled,
+        !config.dynamic_memory
+    );
+    let provider = Instance::new(&mut store, &provider, &imports! {})?;
+    let foreign = provider.exports.get_function("read")?.clone();
+    let host = Function::new_typed(&mut store, |value: i32, _: i32| value + 101);
+
+    let caller = Module::new(
+        &store,
+        r#"(module
+            (import "env" "read" (func $read (param i32 i32) (result i32)))
+            (func (export "direct") (param i32 i32) (result i32)
+                local.get 0 local.get 1 call $read)
+            (func (export "tail") (param i32 i32) (result i32)
+                local.get 0 local.get 1 return_call $read
+                unreachable))"#,
+    )?;
+    assert!(!caller.info().m0_pass_param_enabled);
+
+    // Exercise both imported-call ABI branches. A tail call must not execute
+    // the unreachable instruction, even when the callee requires an m0 argument.
+    for (target, expected) in [(foreign, 73), (host, 101)] {
+        let instance = Instance::new(
+            &mut store,
+            &caller,
+            &imports! { "env" => { "read" => target } },
+        )?;
+        for name in ["direct", "tail"] {
+            let run: TypedFunction<(i32, i32), i32> =
+                instance.exports.get_typed_function(&store, name)?;
+            assert_eq!(run.call(&mut store, 0, 37)?, expected);
+        }
+    }
 
     Ok(())
 }
@@ -1465,6 +1743,1025 @@ fn functions_max_stack_usage(mut config: crate::Config) -> Result<()> {
         }
         crate::Compiler::V8 => unreachable!(),
     }
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn table_huge(config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    // It's fine to create all these table per se, the failure will occur during instantiation.
+    let mut store = config.store();
+    Module::new(&store, "(module (table 10000000 funcref))")?;
+
+    Table::new(
+        &mut store,
+        TableType::new(Type::FuncRef, 1, Some(10_000_000)),
+        Value::FuncRef(None),
+    )
+    .unwrap();
+    Table::new(
+        &mut store,
+        TableType::new(Type::FuncRef, 10_000_000, None),
+        Value::FuncRef(None),
+    )
+    .unwrap();
+    Table::new(
+        &mut store,
+        TableType::new(Type::FuncRef, 10_000_000, Some(10_000_000)),
+        Value::FuncRef(None),
+    )
+    .unwrap();
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn table_import_element_type_mismatch(mut config: crate::Config) -> Result<()> {
+    let mut store = config.store();
+    let module = Module::new(
+        &store,
+        r#"(module (import "env" "table" (table 1 externref)))"#,
+    )?;
+    let table = Table::new(
+        &mut store,
+        TableType::new(Type::FuncRef, 1, None),
+        Value::FuncRef(None),
+    )?;
+    let imports = imports! {
+        "env" => {
+            "table" => table,
+        },
+    };
+
+    assert!(
+        Instance::new(&mut store, &module, &imports).is_err(),
+        "a funcref table was accepted for an externref table import"
+    );
+
+    Ok(())
+}
+
+#[cfg(feature = "llvm")]
+fn static_memory_calls(enable_m0: bool) -> Result<()> {
+    use wasmer_compiler::{BaseTunables, CompilerConfig, EngineBuilder, Tunables};
+    use wasmer_compiler_llvm::{LLVM, LLVMCallbacks};
+
+    fn read_preopt_ir(path: &Path) -> Result<Vec<String>> {
+        let mut modules = Vec::new();
+        for entry in fs::read_dir(path)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                modules.extend(read_preopt_ir(&path)?);
+            } else if path.to_string_lossy().ends_with(".preopt.ll") {
+                modules.push(fs::read_to_string(path)?);
+            }
+        }
+        Ok(modules)
+    }
+
+    let temp = tempfile::tempdir()?;
+    let mut config = LLVM::new();
+    config.enable_m0_pass_param(enable_m0);
+    config.callbacks(Some(LLVMCallbacks::new(temp.path().to_owned())?));
+
+    let tunables = BaseTunables::new();
+    assert!(matches!(
+        tunables.memory_style(&MemoryType::new(1, Some(2), false)),
+        MemoryStyle::Static
+    ));
+    let mut engine = EngineBuilder::new(config).engine();
+    engine.set_tunables(tunables);
+    let mut store = Store::new(engine);
+    let module = Module::new(
+        &store,
+        r#"(module
+            (type $unary (func (param i32) (result i32)))
+            (import "host" "typed" (func $typed (type $unary)))
+            (import "host" "dynamic" (func $dynamic (type $unary)))
+            (memory (export "memory") 1 2)
+            (table (export "table") 4 funcref)
+            (elem (i32.const 0) $load $typed $dynamic)
+            (data (i32.const 0) "\2a\00\00\00")
+            (func $load (export "load") (type $unary)
+                (i32.load (local.get 0)))
+            (func (export "direct") (type $unary)
+                (call $load (local.get 0)))
+            (func (export "indirect") (param i32 i32) (result i32)
+                (call_indirect (type $unary) (local.get 0) (local.get 1)))
+            (func (export "host_calls") (type $unary)
+                (i32.add (call $typed (local.get 0)) (call $dynamic (local.get 0))))
+            (func (export "multi") (param i32) (result i32 i64 i32)
+                (call $load (local.get 0))
+                (i64.const 123456789)
+                (i32.const 7))
+            (func (export "grow") (result i32)
+                (memory.grow (i32.const 1))))"#,
+    )?;
+
+    // Check the lowered ABI before executing it: functions and call trampolines
+    // must agree, and disabling m0 must retain static memory code generation.
+    let ir = read_preopt_ir(temp.path())?;
+    assert!(!ir.is_empty());
+    assert_eq!(ir.iter().any(|ir| ir.contains("%m0_base_ptr")), enable_m0);
+    assert_eq!(
+        ir.iter().any(|ir| ir.contains("%trmpl_m0_base_ptr")),
+        enable_m0
+    );
+    assert!(ir.iter().all(|ir| !ir.contains("load_offset_end")));
+
+    let typed = Function::new_typed(&mut store, |value: i32| value + 10);
+    let dynamic = Function::new(
+        &mut store,
+        FunctionType::new([Type::I32], [Type::I32]),
+        |args| Ok(vec![Value::I32(args[0].unwrap_i32() + 20)]),
+    );
+    let imports = imports! { "host" => { "typed" => typed, "dynamic" => dynamic } };
+    // Exercise the serialized artifact too: its trampolines must retain this ABI.
+    let serialized = module.serialize()?;
+    let module = unsafe { Module::deserialize(&store, serialized)? };
+    let instance = Instance::new(&mut store, &module, &imports)?;
+    let direct = instance
+        .exports
+        .get_typed_function::<i32, i32>(&store, "direct")?;
+    assert_eq!(direct.call(&mut store, 0)?, 42);
+    let indirect = instance
+        .exports
+        .get_typed_function::<(i32, i32), i32>(&store, "indirect")?;
+    assert_eq!(indirect.call(&mut store, 0, 0)?, 42);
+    assert_eq!(indirect.call(&mut store, 7, 1)?, 17);
+    assert_eq!(indirect.call(&mut store, 7, 2)?, 27);
+    assert_eq!(
+        &*instance
+            .exports
+            .get_function("host_calls")?
+            .call(&mut store, &[Value::I32(7)])?,
+        &[Value::I32(44)]
+    );
+    assert_eq!(
+        &*instance
+            .exports
+            .get_function("multi")?
+            .call(&mut store, &[Value::I32(0)])?,
+        &[Value::I32(42), Value::I64(123456789), Value::I32(7)]
+    );
+    let memory = instance.exports.get_memory("memory")?;
+    let base = memory.view(&store).data_ptr();
+    let grow = instance
+        .exports
+        .get_typed_function::<(), i32>(&store, "grow")?;
+    assert_eq!(grow.call(&mut store)?, 1);
+    assert_eq!(memory.view(&store).data_ptr(), base);
+    memory.view(&store).write(65536, &99_i32.to_le_bytes())?;
+    assert_eq!(direct.call(&mut store, 65536)?, 99);
+    assert_eq!(indirect.call(&mut store, 65536, 0)?, 99);
+    assert!(direct.call(&mut store, 131072).is_err());
+    assert_eq!(grow.call(&mut store)?, -1);
+
+    if !enable_m0 {
+        // A runtime-populated table entry must not be dispatched using the m0
+        // optimization's assumptions about the original element initializer.
+        let load = instance.exports.get_function("load")?.clone();
+        instance
+            .exports
+            .get_table("table")?
+            .set(&mut store, 3, Value::FuncRef(Some(load)))?;
+        assert_eq!(indirect.call(&mut store, 65536, 3)?, 99);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn llvm_static_memory_without_m0() -> Result<()> {
+    static_memory_calls(false)
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn llvm_static_memory_with_m0() -> Result<()> {
+    static_memory_calls(true)
+}
+
+#[compiler_test(issues)]
+fn i32_clz_ctz_after_i64_wrap(config: crate::Config) -> Result<()> {
+    let mut store = if config.compiler == crate::Compiler::Singlepass {
+        use wasmer::sys::{CpuFeature, EngineBuilder, Target};
+
+        let target = Target::default();
+        let mut cpu_features = *target.cpu_features();
+        cpu_features.remove(CpuFeature::LZCNT);
+        let target = Target::new(target.triple().clone(), cpu_features);
+        let compiler = config.compiler_config(
+            config.canonicalize_nans,
+            config.allow_unaligned_memory_accesses,
+        );
+        let engine = EngineBuilder::new(compiler)
+            .set_target(Some(target))
+            .engine();
+        Store::new(engine)
+    } else {
+        config.store()
+    };
+    let wat = r#"
+    (module
+      (type (;0;) (func (param i64) (result i32)))
+      (export "clz" (func 0))
+      (export "ctz" (func 1))
+      (func (;0;) (type 0) (param $x i64) (result i32)
+        (local $t i32)
+        i64.const 1
+        i64.const 2
+        i64.const 3
+        i64.const 4
+        local.get $x
+        drop
+        local.get $x
+        drop
+        local.get $x
+        drop
+        local.get $x
+        drop
+        drop
+        drop
+        drop
+        drop
+        local.get $x
+        local.get $x
+        local.get $x
+        local.get $x
+        local.get $x
+        i32.wrap_i64
+        local.set $t
+        drop
+        drop
+        drop
+        drop
+        local.get $t
+        i32.clz
+      )
+      (func (;1;) (type 0) (param $x i64) (result i32)
+        (local $t i32)
+        local.get $x
+        local.get $x
+        local.get $x
+        local.get $x
+        local.get $x
+        i32.wrap_i64
+        local.set $t
+        drop
+        drop
+        drop
+        drop
+        local.get $t
+        i32.ctz
+      )
+    )
+    "#;
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let clz: TypedFunction<i64, i32> = instance.exports.get_typed_function(&store, "clz")?;
+    let ctz: TypedFunction<i64, i32> = instance.exports.get_typed_function(&store, "ctz")?;
+
+    for upper in [0_u64, 1, 0x8000_0000, 0xffff_ffff] {
+        for lower in [0_u32, 1, 2, 0x8000_0000, 0xffff_ffff] {
+            let input = ((upper << 32) | u64::from(lower)) as i64;
+            assert_eq!(
+                clz.call(&mut store, input)?,
+                lower.leading_zeros() as i32,
+                "clz({input:#x})"
+            );
+            assert_eq!(
+                ctz.call(&mut store, input)?,
+                lower.trailing_zeros() as i32,
+                "ctz({input:#x})"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[compiler_test(control_flow)]
+fn implicit_else_reclaims_inputs(config: crate::Config) -> Result<()> {
+    for param_count in [0, 1, 2] {
+        // Cover register inputs, spills, and both ARM64 stack-alignment parities.
+        for prefix_count in [0, 4, 31, 32] {
+            let types = " i64".repeat(param_count);
+            let block_type = if param_count == 0 { "" } else { "(type $pass)" };
+            let pushes = "local.get $value\n".repeat(prefix_count + param_count);
+            let drops = "drop\n".repeat(prefix_count);
+            let checks = "local.get $expected i64.ne if unreachable end\n".repeat(param_count);
+            let replace = "drop\n".repeat(param_count) + &"i64.const 42\n".repeat(param_count);
+            for (name, body, explicit_else, true_reachable, true_result) in [
+                ("empty", "", false, true, 123),
+                ("replace", replace.as_str(), false, true, 42),
+                ("branch", "br 0", false, true, 123),
+                ("unreachable", "unreachable", false, false, 123),
+                (
+                    "nested-unreachable",
+                    "unreachable block i32.const 0 if end end",
+                    false,
+                    false,
+                    123,
+                ),
+                ("explicit-else", replace.as_str(), true, true, 42),
+            ] {
+                let else_text = if explicit_else { "else" } else { "" };
+                let wat = format!(
+                    r#"(module
+                        (type $pass (func (param {types}) (result {types})))
+                        (func $probe)
+                        (func (export "check")
+                            (param $value i64) (param $condition i32) (param $expected i64)
+                            (result i32) (local $remaining i32)
+                            i32.const 400000 local.set $remaining
+                            loop
+                                {pushes}
+                                local.get $condition
+                                if {block_type} {body} {else_text} end
+                                {checks}
+                                {drops}
+                                call $probe
+                                local.get $remaining i32.const 1 i32.sub
+                                local.tee $remaining br_if 0
+                            end
+                            i32.const 1))"#
+                );
+                let mut store = config.store();
+                let module = Module::new(&store, &wat)?;
+                let instance = Instance::new(&mut store, &module, &imports! {})?;
+                let check = instance
+                    .exports
+                    .get_typed_function::<(i64, i32, i64), i32>(&store, "check")?;
+                for condition in 0..=i32::from(true_reachable) {
+                    let expected = if condition == 0 { 123 } else { true_result };
+                    // A return-value assertion alone misses leaked native stack slots:
+                    // the function epilogue restores SP from FP. Repetition exposes
+                    // the leak, and the nonrecursive probe touches the stack on every
+                    // iteration so an imbalance traps at the stack's guard page.
+                    let result = check
+                        .call(&mut store, 123, condition, expected)
+                        .with_context(|| {
+                            format!(
+                                "{name}: params={param_count}, prefix={prefix_count}, condition={condition}"
+                            )
+                        })?;
+                    assert_eq!(result, 1);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn table_mismatch_types(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    let mut store = config.store();
+    let table = Table::new(
+        &mut store,
+        TableType::new(Type::ExternRef, 0, Some(1)),
+        Value::ExternRef(None),
+    )?;
+    let funcref = Function::new_typed(&mut store, || {});
+
+    let result = Table::new(
+        &mut store,
+        TableType::new(Type::ExternRef, 1, Some(1)),
+        Value::FuncRef(Some(funcref.clone())),
+    );
+    assert!(result.is_err());
+
+    let result = table.grow(&mut store, 1, Value::FuncRef(Some(funcref.clone())));
+    assert!(result.is_err());
+    assert_eq!(table.size(&store), 0);
+    assert_eq!(table.get(&mut store, 0), None);
+
+    let table = Table::new(
+        &mut store,
+        TableType::new(Type::FuncRef, 0, Some(1)),
+        Value::FuncRef(None),
+    )?;
+    let externref = ExternRef::new(&mut store, 42usize);
+
+    let result = table.grow(&mut store, 1, Value::ExternRef(Some(externref)));
+    assert!(result.is_err());
+    assert_eq!(table.size(&store), 0);
+    assert_eq!(table.get(&mut store, 0), None);
+
+    let table = Table::new(
+        &mut store,
+        TableType::new(Type::ExternRef, 1, Some(1)),
+        Value::ExternRef(None),
+    )?;
+
+    let result = table.set(&mut store, 0, Value::FuncRef(Some(funcref)));
+    assert!(result.is_err());
+    assert!(matches!(
+        table.get(&mut store, 0),
+        Some(Value::ExternRef(None))
+    ));
+
+    let result = table.set(&mut store, 0, Value::I32(42));
+    assert!(result.is_err());
+    assert!(matches!(
+        table.get(&mut store, 0),
+        Some(Value::ExternRef(None))
+    ));
+
+    let table = Table::new(
+        &mut store,
+        TableType::new(Type::FuncRef, 1, Some(1)),
+        Value::FuncRef(None),
+    )?;
+    let externref = ExternRef::new(&mut store, 42usize);
+
+    let result = table.set(&mut store, 0, Value::ExternRef(Some(externref)));
+    assert!(result.is_err());
+    assert!(matches!(
+        table.get(&mut store, 0),
+        Some(Value::FuncRef(None))
+    ));
+
+    let externref_table = Table::new(
+        &mut store,
+        TableType::new(Type::ExternRef, 1, Some(1)),
+        Value::ExternRef(None),
+    )?;
+    let result = Table::copy(&mut store, &externref_table, 0, &table, 0, 1);
+    assert!(result.is_err());
+    assert!(matches!(
+        externref_table.get(&mut store, 0),
+        Some(Value::ExternRef(None))
+    ));
+    Ok(())
+}
+
+#[cfg(feature = "llvm")]
+#[compiler_test(issues)]
+fn indirect_call_runtime_m0_abi(mut config: crate::Config) -> Result<()> {
+    if config.compiler != crate::Compiler::LLVM {
+        return Ok(());
+    }
+    let mut features = wasmer::sys::Features::new();
+    features.tail_call(true);
+    config.set_features(features);
+    let mut store = config.store();
+
+    let provider = Module::new(
+        &store,
+        r#"
+        (module
+          (import "env" "memory" (memory 1 1))
+          (func (export "read") (param i32) (result i32)
+            i32.const 0 i32.load local.get 0 i32.add))
+    "#,
+    )?;
+    let memory = Memory::new(&mut store, MemoryType::new(1, Some(1), false))?;
+    memory.view(&store).write(0, &73_i32.to_le_bytes())?;
+    let provider = Instance::new(
+        &mut store,
+        &provider,
+        &imports! {
+            "env" => { "memory" => memory }
+        },
+    )?;
+    let foreign = provider.exports.get_function("read")?.clone();
+
+    let no_memory = Module::new(
+        &store,
+        r#"
+        (module (func (export "read") (param i32) (result i32)
+          local.get 0 i32.const 91 i32.add))
+    "#,
+    )?;
+    let no_memory = Instance::new(&mut store, &no_memory, &imports! {})?;
+    let no_m0 = no_memory.exports.get_function("read")?.clone();
+    let host = Function::new_typed(&mut store, |value: i32| value + 101);
+
+    for (caller_has_memory, table_max) in [(false, ""), (false, "2"), (true, ""), (true, "2")] {
+        let memory = if caller_has_memory {
+            r#"(memory (export "memory") 1 1)
+               (data (i32.const 0) "\17\00\00\00")"#
+        } else {
+            ""
+        };
+        let local_value = if caller_has_memory {
+            "i32.const 0 i32.load"
+        } else {
+            "i32.const 23"
+        };
+        let module = Module::new(
+            &store,
+            format!(
+                r#"
+            (module
+              (type $t (func (param i32) (result i32)))
+              {memory}
+              (table (export "table") 2 {table_max} funcref)
+              (elem (i32.const 0) $local)
+              (func $local (export "local") (type $t) (param i32) (result i32)
+                {local_value} local.get 0 i32.add)
+              (func (export "set") (param i32 funcref)
+                local.get 0 local.get 1 table.set)
+              (func (export "run") (param i32 i32) (result i32)
+                local.get 0 local.get 1 call_indirect (type $t))
+              (func (export "tail") (param i32 i32) (result i32)
+                local.get 0 local.get 1 return_call_indirect (type $t)))
+        "#
+            ),
+        )?;
+        // The entry-point ABI flag must survive artifact serialization.
+        let module = unsafe { Module::deserialize(&store, module.serialize()?)? };
+        let instance = Instance::new(&mut store, &module, &imports! {})?;
+        let other_instance = Instance::new(&mut store, &module, &imports! {})?;
+        if caller_has_memory {
+            other_instance
+                .exports
+                .get_memory("memory")?
+                .view(&store)
+                .write(0, &53_i32.to_le_bytes())?;
+        }
+        let set = instance.exports.get_function("set")?;
+        let run: TypedFunction<(i32, i32), i32> =
+            instance.exports.get_typed_function(&store, "run")?;
+        let tail: TypedFunction<(i32, i32), i32> =
+            instance.exports.get_typed_function(&store, "tail")?;
+        assert_eq!(run.call(&mut store, 7, 0)?, 30);
+        assert!(run.call(&mut store, 7, 1).is_err());
+        assert!(run.call(&mut store, 7, 2).is_err());
+
+        let local = instance.exports.get_function("local")?.clone();
+        let other = other_instance.exports.get_function("local")?.clone();
+        for (target, base) in [
+            (foreign.clone(), 73),
+            (no_m0.clone(), 91),
+            (host.clone(), 101),
+            (other, if caller_has_memory { 53 } else { 23 }),
+            (local, 23),
+        ] {
+            // Replace both an initialized slot and one absent from the initializer.
+            for slot in 0..2 {
+                let value = Value::FuncRef(Some(target.clone()));
+                if table_max.is_empty() {
+                    instance
+                        .exports
+                        .get_table("table")?
+                        .set(&mut store, slot as u32, value)?;
+                } else {
+                    // Fixed tables also keep an inline cache, updated by the Wasm setter.
+                    set.call(&mut store, &[Value::I32(slot), value])?;
+                }
+                assert_eq!(run.call(&mut store, 7, slot)?, base + 7);
+                assert_eq!(tail.call(&mut store, 7, slot)?, base + 7);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn fixed_funcref_table_external_mutations(config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    let mut store = config.store();
+    let owner = Module::new(
+        &store,
+        r#"(module
+            (type $ret (func (result i32)))
+            (table (export "table") 2 2 funcref)
+            (func $original (result i32) i32.const 1)
+            (elem (i32.const 0) $original $original)
+            (func (export "call") (param i32) (result i32)
+                local.get 0 call_indirect (type $ret)))"#,
+    )?;
+    let owner = Instance::new(&mut store, &owner, &imports! {})?;
+    let table = owner.exports.get_table("table")?.clone();
+    let call: TypedFunction<i32, i32> = owner.exports.get_typed_function(&store, "call")?;
+    assert_eq!(call.call(&mut store, 0)?, 1);
+
+    let replacement = Function::new_typed(&mut store, || 2i32);
+    table.set(&mut store, 0, Value::FuncRef(Some(replacement)))?;
+    assert_eq!(call.call(&mut store, 0)?, 2);
+    Table::copy(&mut store, &table, 1, &table, 0, 1)?;
+    assert_eq!(call.call(&mut store, 1)?, 2);
+    table.set(&mut store, 0, Value::FuncRef(None))?;
+    assert!(call.call(&mut store, 0).is_err());
+
+    let mutator = Module::new(
+        &store,
+        r#"(module
+            (import "env" "table" (table 2 2 funcref))
+            (func $replacement (result i32) i32.const 3)
+            (elem (i32.const 0) $replacement)
+            (elem $passive func $replacement)
+            (func (export "set")
+                i32.const 0 ref.func $replacement table.set 0)
+            (func (export "fill")
+                i32.const 0 ref.func $replacement i32.const 2 table.fill 0)
+            (func (export "copy")
+                i32.const 0 i32.const 1 i32.const 1 table.copy 0 0)
+            (func (export "init")
+                i32.const 0 i32.const 0 i32.const 1 table.init $passive))"#,
+    )?;
+    let mutator = Instance::new(
+        &mut store,
+        &mutator,
+        &imports! { "env" => { "table" => table.clone() } },
+    )?;
+    // Active element initialization through an import updates the owner's cache too.
+    assert_eq!(call.call(&mut store, 0)?, 3);
+    for operation in ["set", "fill", "copy", "init"] {
+        table.set(&mut store, 0, Value::FuncRef(None))?;
+        assert!(call.call(&mut store, 0).is_err());
+        let mutate: TypedFunction<(), ()> =
+            mutator.exports.get_typed_function(&store, operation)?;
+        mutate.call(&mut store)?;
+        assert_eq!(call.call(&mut store, 0)?, 3, "{operation}");
+    }
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn nested_blocks_stack_overflow(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    // The test is really slow under Cranelift as it's running expensive debug_assert checks!
+    #[cfg(debug_assertions)]
+    {
+        if config.compiler == crate::Compiler::Cranelift {
+            return Ok(());
+        }
+    }
+
+    const NESTED_BLOCKS: usize = 200_000;
+
+    let mut store = config.store();
+    let wat = format!(
+        "(module
+            (func $run (export \"run\") (result i32)
+                {}
+                i32.const 1
+                {}
+            )
+        )",
+        "(block (result i32)\n".repeat(NESTED_BLOCKS),
+        ")".repeat(NESTED_BLOCKS),
+    );
+
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<(), i32> = instance.exports.get_typed_function(&store, "run")?;
+    let result = run.call(&mut store);
+
+    match config.compiler {
+        crate::Compiler::Cranelift | crate::Compiler::LLVM => {
+            // The code generated can optimize out the excessive stack usage.
+            assert_eq!(result.unwrap(), 1);
+        }
+        crate::Compiler::Singlepass => {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "RuntimeError: call stack exhausted"
+            );
+        }
+        crate::Compiler::V8 => unreachable!(),
+    }
+
+    Ok(())
+}
+
+// Walk past the maximum successful depth. Every failure must report a clean stack overflow.
+fn assert_stack_exhaustion_at_recursion_limit(store: &mut Store, run: &TypedFunction<i32, ()>) {
+    // Find the deepest recursion level that still completes successfully.
+    let mut lo = 0i32;
+    let mut hi = 1i32;
+    while run.call(store, hi).is_ok() {
+        lo = hi;
+        hi *= 2;
+    }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if run.call(store, mid).is_ok() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    for n in lo..lo + 2000 {
+        if let Err(e) = run.call(store, n) {
+            assert_eq!(
+                e.to_string(),
+                "RuntimeError: call stack exhausted",
+                "at depth {n}"
+            );
+        }
+    }
+}
+
+#[compiler_test(issues)]
+fn multi_value_call_probe_hole(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    const PARAMS: usize = 200;
+    const RESULTS: usize = 600;
+
+    let wat = format!(
+        "(module
+            (func $sink (param {p}) (result {r})
+                {push_results}
+            )
+            (func $rec (param i32)
+                (if (i32.eqz (local.get 0))
+                    (then
+                        {push_args}
+                        (call $sink)
+                        {drops}
+                    )
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )",
+        p = "i64 ".repeat(PARAMS),
+        r = "i64 ".repeat(RESULTS),
+        push_results = "(i64.const 0)\n".repeat(RESULTS),
+        push_args = "(i64.const 1)\n".repeat(PARAMS),
+        drops = "(drop)\n".repeat(RESULTS),
+    );
+
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn all_params_static_area_probe_hole(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    const PARAMS: usize = 1000;
+
+    let wat = format!(
+        "(module
+            (func $big (param {p}))
+            (func $rec (param i32)
+                (if (i32.eqz (local.get 0))
+                    (then {push_args} (call $big))
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )",
+        p = "i64 ".repeat(PARAMS),
+        push_args = "(i64.const 1)\n".repeat(PARAMS),
+    );
+
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn probe_watermark_control_flow(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    const NEST: usize = 1000;
+
+    let nest = format!(
+        "{}(i32.const 1){}",
+        "(block (result i32)\n".repeat(NEST),
+        ")".repeat(NEST)
+    );
+    let wat = format!(
+        "(module
+            (func $victim (param i32)
+                (if (local.get 0) (then (drop {nest})))
+                (drop {nest})
+            )
+            (func $rec (param i32)
+                (if (i32.eqz (local.get 0))
+                    (then (call $victim (i32.const 0)))
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )"
+    );
+
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn many_locals_probe(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+    const LOCALS: usize = 5000;
+    let wat = format!(
+        "(module
+            (func $rec (param i32) (local {l})
+                (if (i32.eqz (local.get 0))
+                    (then (nop))
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )",
+        l = "i64 ".repeat(LOCALS)
+    );
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn loop_block_params_probe(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+    const N: usize = 800;
+    let wat = format!(
+        "(module
+            (func $victim (param i32)
+                {push}
+                (loop (param {p}) (result {p})
+                )
+                {drops}
+            )
+            (func $rec (param i32)
+                (if (i32.eqz (local.get 0))
+                    (then (call $victim (i32.const 0)))
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )",
+        p = "i64 ".repeat(N),
+        push = "(i64.const 3)\n".repeat(N),
+        drops = "(drop)\n".repeat(N),
+    );
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn many_results(mut config: crate::Config) -> Result<()> {
+    const RESULTS: usize = 1000;
+
+    let wat = format!(
+        "(module
+            (func (export \"many_results\") (result {result_types})
+                {result_values}
+            )
+        )",
+        result_types = "i64 ".repeat(RESULTS),
+        result_values = (0..RESULTS).map(|i| format!("i64.const {i}")).join("\n"),
+    );
+
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let results = instance
+        .exports
+        .get_function("many_results")?
+        .call(&mut store, &[])?;
+
+    assert_eq!(results.len(), RESULTS);
+    for (i, result) in results.iter().enumerate() {
+        assert_eq!(result, &Value::I64(i as i64), "result {i}");
+    }
+
+    Ok(())
+}
+
+/// Exercise the import trampoline, rather than passing the arguments through
+/// the host-to-Wasm entry trampoline.
+#[compiler_test(issues)]
+fn import_trampoline_with_many_arguments(mut config: crate::Config) -> Result<()> {
+    for params in [1, 10, 100, 500, 1000] {
+        let mut store = config.store();
+        let wat = format!(
+            r#"(module
+                (import "host" "sum" (func $sum (param {types}) (result i64)))
+                (func (export "run") (result i64)
+                    {arguments}
+                    call $sum))"#,
+            types = "i64 ".repeat(params),
+            arguments = (1..=params).map(|i| format!("i64.const {i}")).join("\n"),
+        );
+        let module = Module::new(&store, wat)
+            .with_context(|| format!("Cannot compile import with {params} arguments"))?;
+        let sum = Function::new(
+            &mut store,
+            FunctionType::new(vec![Type::I64; params], vec![Type::I64]),
+            move |args| {
+                assert_eq!(args.len(), params);
+                // Check every slot: a sum alone would not detect reordered arguments.
+                for (i, arg) in args.iter().enumerate() {
+                    assert_eq!(arg, &Value::I64(i as i64 + 1), "argument {i} of {params}");
+                }
+                Ok(vec![Value::I64((1..=params as i64).sum())])
+            },
+        );
+        let instance = Instance::new(
+            &mut store,
+            &module,
+            &imports! { "host" => { "sum" => sum } },
+        )?;
+        let run: TypedFunction<(), i64> = instance.exports.get_typed_function(&store, "run")?;
+        // Repeated calls also exercise stack restoration after the large call.
+        for _ in 0..3 {
+            assert_eq!(
+                run.call(&mut store)?,
+                (1..=params as i64).sum::<i64>(),
+                "import with {params} arguments",
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn dynamic_function_probes_large_values_array(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    const PARAMS: usize = 300;
+
+    let wat = format!(
+        "(module
+            (import \"host\" \"large\" (func $large (param {params})))
+            (func $rec (param i32)
+                (if (i32.eqz (local.get 0))
+                    (then {arguments} (call $large))
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )",
+        params = "i64 ".repeat(PARAMS),
+        arguments = "(i64.const 0)\n".repeat(PARAMS),
+    );
+
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let large = Function::new(
+        &mut store,
+        FunctionType::new(vec![Type::I64; PARAMS], vec![]),
+        |_| Ok(vec![]),
+    );
+    let instance = Instance::new(
+        &mut store,
+        &module,
+        &imports! { "host" => { "large" => large } },
+    )?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
 
     Ok(())
 }

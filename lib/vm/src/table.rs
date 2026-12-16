@@ -6,17 +6,16 @@
 //! `Table` is to WebAssembly tables what `Memory` is to WebAssembly linear memories.
 
 use crate::Trap;
+use crate::VMCallerCheckedAnyfunc;
 use crate::VMExternRef;
 use crate::VMFuncRef;
 use crate::store::MaybeInstanceOwned;
 use crate::vmcontext::VMTableDefinition;
-use bytesize::ByteSize;
 use std::cell::UnsafeCell;
 use std::convert::TryFrom;
 use std::fmt;
 use std::ptr::NonNull;
-use wasmer_types::TableStyle;
-use wasmer_types::{TableType, TrapCode, Type as ValType};
+use wasmer_types::{TableStyle, TableType, TrapCode, Type as ValType};
 
 /// A reference stored in a table. Can be either an externref or a funcref.
 #[derive(Debug, Clone)]
@@ -69,7 +68,12 @@ impl Default for TableElement {
     }
 }
 
-const TABLE_MAX_SIZE: usize = ByteSize::mib(128).as_u64() as usize;
+fn anyfunc_from_funcref(funcref: Option<VMFuncRef>) -> VMCallerCheckedAnyfunc {
+    match funcref {
+        Some(funcref) => unsafe { *funcref.0.as_ptr() },
+        None => VMCallerCheckedAnyfunc::null(),
+    }
+}
 
 /// A table instance.
 #[derive(Debug)]
@@ -81,6 +85,8 @@ pub struct VMTable {
     /// Our chosen implementation style.
     style: TableStyle,
     vm_table_definition: MaybeInstanceOwned<VMTableDefinition>,
+    // Owned by the defining instance, just like an instance-owned table definition.
+    fixed_funcref_anyfuncs: Option<NonNull<VMCallerCheckedAnyfunc>>,
 }
 
 impl VMTable {
@@ -135,19 +141,6 @@ impl VMTable {
                     table.minimum, max
                 ));
             }
-            if table.minimum as usize > TABLE_MAX_SIZE {
-                return Err(format!(
-                    "Table minimum ({}) is larger than maximum allowed size ({TABLE_MAX_SIZE})!",
-                    table.minimum
-                ));
-            }
-            if let Some(max) = table.maximum
-                && max as usize > TABLE_MAX_SIZE
-            {
-                return Err(format!(
-                    "Table maximum ({max}) is larger than maximum allowed size ({TABLE_MAX_SIZE})!",
-                ));
-            }
             let table_minimum = usize::try_from(table.minimum)
                 .map_err(|_| "Table minimum is bigger than usize".to_string())?;
             let mut vec = vec![RawTableElement::default(); table_minimum];
@@ -158,6 +151,7 @@ impl VMTable {
                     maximum: table.maximum,
                     table: *table,
                     style: style.clone(),
+                    fixed_funcref_anyfuncs: None,
                     vm_table_definition: if let Some(table_loc) = vm_table_location {
                         {
                             let mut ptr = table_loc;
@@ -173,6 +167,24 @@ impl VMTable {
                         })))
                     },
                 }),
+            }
+        }
+    }
+
+    /// Attach the defining instance's inline cache and initialize it.
+    ///
+    /// # Safety
+    /// `base` must point to `self.size()` writable entries that remain valid for
+    /// the lifetime of this table, as with an instance-owned table definition.
+    pub(crate) unsafe fn set_fixed_funcref_anyfuncs(
+        &mut self,
+        base: NonNull<VMCallerCheckedAnyfunc>,
+    ) {
+        assert!(self.table.is_fixed_funcref_table());
+        self.fixed_funcref_anyfuncs = Some(base);
+        for (index, element) in self.vec.iter().enumerate() {
+            unsafe {
+                *base.as_ptr().add(index) = anyfunc_from_funcref(element.func_ref);
             }
         }
     }
@@ -216,6 +228,17 @@ impl VMTable {
         if self.maximum.is_some_and(|max| new_len > max) {
             return None;
         }
+
+        match self.table.ty {
+            ValType::FuncRef if !matches!(init_value, TableElement::FuncRef(_)) => {
+                return None;
+            }
+            ValType::ExternRef if !matches!(init_value, TableElement::ExternRef(_)) => {
+                return None;
+            }
+            _ => {}
+        }
+
         if new_len == size {
             debug_assert_eq!(delta, 0);
             return Some(size);
@@ -270,13 +293,16 @@ impl VMTable {
                     (ValType::ExternRef, r @ TableElement::ExternRef(_)) => {
                         *slot = r.into();
                     }
-                    (ValType::FuncRef, r @ TableElement::FuncRef(_)) => {
-                        *slot = r.into();
+                    (ValType::FuncRef, TableElement::FuncRef(funcref)) => {
+                        *slot = TableElement::FuncRef(funcref).into();
+                        if let Some(base) = self.fixed_funcref_anyfuncs {
+                            unsafe {
+                                *base.as_ptr().add(index as usize) = anyfunc_from_funcref(funcref);
+                            }
+                        }
                     }
-                    // This path should never be hit by the generated code due to Wasm
-                    // validation.
-                    (ty, v) => {
-                        panic!("Attempted to set a table of type {ty} with the value {v:?}")
+                    _ => {
+                        return Err(Trap::lib(TrapCode::TableElementTypeMismatch));
                     }
                 };
 
@@ -302,7 +328,25 @@ impl VMTable {
 
     /// Restore the table contents and size to a captured
     /// [`snapshot_elements`](VMTable::snapshot_elements) image.
+    ///
+    /// A fixed funcref table also rewrites the defining instance's inline
+    /// anyfunc cache. `call_indirect` dispatches through that cache rather
+    /// than the backing vec, so restoring the vec alone would leave a
+    /// `table.set` made since the snapshot visible to indirect calls.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a fixed funcref table is given an image of a different
+    /// length. Such tables never change size, and the inline cache holds
+    /// exactly `size` entries.
     pub fn restore_elements(&mut self, elements: &[RawTableElement]) {
+        if self.fixed_funcref_anyfuncs.is_some() {
+            assert_eq!(
+                elements.len(),
+                self.vec.len(),
+                "a fixed funcref table cannot be restored to a different size"
+            );
+        }
         self.vec.clear();
         self.vec.extend_from_slice(elements);
         // Keep the VM-visible definition in sync with the resized backing vec.
@@ -311,6 +355,16 @@ impl VMTable {
             let td = td.as_mut();
             td.current_elements = self.vec.len() as u32;
             td.base = self.vec.as_mut_ptr() as _;
+        }
+        if let Some(base) = self.fixed_funcref_anyfuncs {
+            for (index, element) in self.vec.iter().enumerate() {
+                // SAFETY: the cache was attached with `self.size()` entries and
+                // the length check above keeps the restored image the same size;
+                // fixed funcref tables only ever hold funcrefs.
+                unsafe {
+                    *base.as_ptr().add(index) = anyfunc_from_funcref(element.func_ref);
+                }
+            }
         }
     }
 

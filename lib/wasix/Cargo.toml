@@ -1,6 +1,6 @@
 [package]
 name = "wasmer-wasix"
-version = "0.704.0"
+version = "0.706.0"
 description = "WASI and WASIX implementation library for Wasmer WebAssembly runtime"
 categories = ["wasm", "os"]
 keywords = ["wasm", "webassembly", "wasi", "sandbox", "ABI"]
@@ -20,30 +20,33 @@ harness = false
 required-features = ["sys-thread"]
 
 [dependencies]
-wasmer-package.workspace = true
-wasmer-wasix-types = { path = "../wasi-types", version = "0.704.0", features = [
+wasmer-package = { workspace = true, features = ["execution"] }
+wasmer-wasix-types = { path = "../wasi-types", version = "0.706.0", features = [
   "enable-serde",
 ] }
-wasmer-types = { path = "../types", version = "=7.4.0", default-features = false }
-wasmer = { path = "../api", version = "=7.4.0", default-features = false, features = [
+wasmer-types = { path = "../types", version = "=7.6.0", default-features = false }
+wasmer-asyncify = { path = "../asyncify", version = "=7.6.0", features = [
   "experimental-async",
 ] }
-virtual-mio = { path = "../virtual-io", version = "0.704.0", default-features = false }
-virtual-fs = { path = "../virtual-fs", version = "0.704.0", default-features = false, features = [
+wasmer = { path = "../api", version = "=7.6.0", default-features = false, features = [
+  "experimental-async",
+] }
+virtual-mio = { path = "../virtual-io", version = "0.706.0", default-features = false }
+virtual-fs = { path = "../virtual-fs", version = "0.706.0", default-features = false, features = [
   "webc-fs",
 ] }
-virtual-net = { path = "../virtual-net", version = "0.704.0", default-features = false, features = [
+virtual-net = { path = "../virtual-net", version = "0.706.0", default-features = false, features = [
   "rkyv",
 ] }
-wasmer-journal = { path = "../journal", version = "0.704.0", default-features = false }
-wasmer-config = { version = "0.704.0", path = "../config" }
+wasmer-journal = { path = "../journal", version = "0.706.0", default-features = false }
+wasmer-config = { version = "0.706.0", path = "../config" }
 
 http.workspace = true
 dashmap.workspace = true
 fnv.workspace = true
 base64.workspace = true
 webc.workspace = true
-serde_yaml.workspace = true
+yaml_serde.workspace = true
 rkyv.workspace = true
 shared-buffer.workspace = true
 hyper = { workspace = true, features = ["server"], optional = true }
@@ -51,7 +54,6 @@ derive_more.workspace = true
 wasm-encoder.workspace = true
 
 xxhash-rust = { workspace = true, features = ["xxh64"] }
-rusty_pool = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 getrandom.workspace = true
@@ -63,6 +65,7 @@ chrono = { workspace = true, default-features = false, features = [
   "clock",
 ], optional = true }
 bytes.workspace = true
+web-time.workspace = true
 anyhow.workspace = true
 sha2.workspace = true
 waker-fn.workspace = true
@@ -116,6 +119,8 @@ web-sys = { workspace = true, features = [
   "WorkerGlobalScope",
   "RequestMode",
   "Response",
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
   "Headers",
 ], optional = true }
 hyper-util = { workspace = true, features = [
@@ -127,7 +132,6 @@ hyper-util = { workspace = true, features = [
 ], optional = true }
 http-body-util = { workspace = true, optional = true }
 toml.workspace = true
-pin-utils.workspace = true
 wasmparser.workspace = true
 crossbeam-channel.workspace = true
 bus.workspace = true
@@ -164,7 +168,7 @@ terminal_size.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
-wasmer = { path = "../api", version = "=7.4.0", default-features = false, features = [
+wasmer = { path = "../api", version = "=7.6.0", default-features = false, features = [
   "wat",
   "js-serializable-module",
 ] }
@@ -190,14 +194,14 @@ wasm-bindgen-test.workspace = true
 tracing-wasm.workspace = true
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))'.dev-dependencies]
-wasmer = { path = "../api", version = "=7.4.0", default-features = false, features = [
+wasmer = { path = "../api", version = "=7.6.0", default-features = false, features = [
   "wat",
   "js-serializable-module",
   "cranelift",
 ] }
 
 [target.'cfg(all(not(target_arch = "wasm32"), target_os = "windows"))'.dev-dependencies]
-wasmer = { path = "../api", version = "=7.4.0", default-features = false, features = [
+wasmer = { path = "../api", version = "=7.6.0", default-features = false, features = [
   "wat",
   "js-serializable-module",
   "v8",
@@ -217,6 +221,7 @@ ctrlc = ["tokio/signal"]
 # the minimal sys implementation
 sys-minimal = ["wasmer/sys", "sys-thread", "tokio/fs"]
 sys = [
+  "package-authoring",
   "webc/mmap",
   "time",
   "virtual-mio/sys",
@@ -232,13 +237,15 @@ sys = [
   "wasmer/wat",
   "wasmer/js-serializable-module",
   "wasmer/sys",
+  "wasmer/demangle",
   # We must ensure at least one compiler backend (or `headless`) is enabled for `wasmer/sys`.
   "wasmer/headless",
 ]
+package-authoring = ["wasmer-package/authoring"]
 sys-default = ["sys"]
 sys-poll = []
 extra-logging = []
-sys-thread = ["tokio/rt", "tokio/time", "tokio/rt-multi-thread", "rusty_pool"]
+sys-thread = ["tokio/rt", "tokio/time", "tokio/rt-multi-thread"]
 journal = ["tokio/fs", "wasmer-journal/log-file"]
 
 # Deprecated. Kept it for compatibility
@@ -258,7 +265,6 @@ js = [
   "web-sys",
   "wasmer/js-default",
   "wasmer/wasm-types-polyfill",
-  "wasmer/wat",
   "wasmer/js-serializable-module",
 ]
 js-default = ["js"]

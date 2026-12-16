@@ -16,14 +16,13 @@ concurrency:
   cancel-in-progress: true
 env:
   RUST_BACKTRACE: 1
-  # Sparse will be enabled by dtolnay/rust-toolchain when installing nightly
-  # Rust, but it's not stable on 1.69 yet. By explicitly setting the protocol we
-  # can override that behaviour
-  CARGO_REGISTRIES_CRATES_IO_PROTOCOL: git
   NEXTEST_PROFILE: "ci"
   RUSTUP_WINDOWS_PATH_ADD_BIN: 1
   WASI_SDK_VERSION: "22"
   S3_CACHE_VERSION: "3"
+  # Job containers do not inherit the runner pod env; keep equal to the aux pod value.
+  RUNS_ON_S3_BUCKET_CACHE: gha-cache-ci-aux-eu-west-3-public
+  RUNS_ON_AWS_REGION: eu-west-3
   DEV_BACKEND_CIUSER_TOKEN: ${{ secrets.DEV_BACKEND_CIUSER_TOKEN }}
 jobs:
   setup:
@@ -82,30 +81,24 @@ jobs:
       - name: Install LLVM (Linux)
         # $HOME instead of /opt: not root-writable on hardened ARC runners
         run: |
-          mkdir -p $HOME/llvm-22
-          curl -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" --retry 3 --proto '=https' --tlsv1.2 -sSf https://github.com/wasmerio/llvm-custom-builds/releases/download/22.x/llvm-linux-amd64.tar.zst -L -o - | tar --zstd -xf - --strip-components=1 -C $HOME/llvm-22
-          echo "$HOME/llvm-22/bin" >> $GITHUB_PATH
-          echo "LLVM_SYS_221_PREFIX=$HOME/llvm-22" >> $GITHUB_ENV
+          mkdir -p $HOME/llvm-23
+          curl -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" --retry 3 --proto '=https' --tlsv1.2 -sSf https://github.com/wasmerio/llvm-custom-builds/releases/download/23.x/llvm-linux-amd64.tar.zst -L -o - | tar --zstd -xf - --strip-components=1 -C $HOME/llvm-23
+          echo "$HOME/llvm-23/bin" >> $GITHUB_PATH
+          echo "LLVM_SYS_231_PREFIX=$HOME/llvm-23" >> $GITHUB_ENV
       - name: Install taplo
         run: |
           mkdir -p $HOME/.local/bin
           curl -fsSL https://github.com/tamasfe/taplo/releases/latest/download/taplo-linux-x86_64.gz | gzip -d - | install -m 755 /dev/stdin $HOME/.local/bin/taplo
           echo "$HOME/.local/bin" >> $GITHUB_PATH
       - name: Cache
-        # TODO: v3 is unable to Restore the cache for some reason
-        uses: whywaita/actions-cache-s3@v2
+        uses: runs-on/cache@v5
         with:
-          path: |
-            ~/.cargo/*
+          path: &cargo-cache-paths |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             ./target/*
-          key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-wasmer-make-lint-linux-x64
-          aws-s3-bucket: wasmer-rust-artifacts-cache
-          aws-access-key-id: ${{ secrets.CLOUDFLARE_ARTIFACTS_CACHE_ACCESS_TOKEN }}
-          aws-secret-access-key: ${{ secrets.CLOUDFLARE_ARTIFACTS_CACHE_ACCESS_KEY }}
-          aws-region: auto
-          aws-endpoint: https://1541b1e8a3fc6ad155ce67ef38899700.r2.cloudflarestorage.com
-          aws-s3-bucket-endpoint: false
-          aws-s3-force-path-style: true
+          key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-wasmer-make-lint-linux-x64-${{ hashFiles('Cargo.lock') }}
       - run: make lint
         env:
           ENABLE_CRANELIFT: "1"
@@ -166,25 +159,15 @@ jobs:
       - name: Install NodeJS
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
       - name: Install wasm-pack
         run: |
           curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - name: Cache
-        # TODO: v3 is unable to Restore the cache for some reason
-        uses: whywaita/actions-cache-s3@v2
+        uses: runs-on/cache@v5
         with:
-          path: |
-            ~/.cargo/*
-            ./target/*
-          key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-wasmer-make-test-js
-          aws-s3-bucket: wasmer-rust-artifacts-cache
-          aws-access-key-id: ${{ secrets.CLOUDFLARE_ARTIFACTS_CACHE_ACCESS_TOKEN }}
-          aws-secret-access-key: ${{ secrets.CLOUDFLARE_ARTIFACTS_CACHE_ACCESS_KEY }}
-          aws-region: auto
-          aws-endpoint: https://1541b1e8a3fc6ad155ce67ef38899700.r2.cloudflarestorage.com
-          aws-s3-bucket-endpoint: false
-          aws-s3-force-path-style: true
+          path: *cargo-cache-paths
+          key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-wasmer-make-test-js-${{ hashFiles('Cargo.lock') }}
       - name: make test-js
         run: |
           make test-js
@@ -209,7 +192,7 @@ jobs:
           - build: linux-x64
             os: ubuntu-22.04
           - build: macos-arm
-            os: depot-macos-14
+            os: macos-15
         exclude:
           - skip_macos: true
             metadata:
@@ -231,18 +214,18 @@ jobs:
           components: clippy
       - name: Install Nextest
         uses: taiki-e/install-action@nextest
-      - name: Install `ninja`, clang`, `binutils` and `mold` on Ubuntu
+      - name: Install `ninja`, clang`, `binutils` on Ubuntu
         if: startsWith(matrix.metadata.build, 'linux-')
         shell: bash
         run: |
-          sudo apt-get update -y && sudo apt-get install ninja-build clang mold binutils -y
+          sudo apt-get update -y && sudo apt-get install ninja-build clang binutils -y
       - name: Install `ninja` and (brew's) `llvm` on macOS
         if: startsWith(matrix.metadata.build, 'macos-')
         shell: bash
         run: |
-          brew install ninja llvm@22
-          echo "/opt/homebrew/opt/llvm@22/bin" >> $GITHUB_PATH
-          ls -laR /opt/homebrew/opt/llvm@22/bin/
+          brew install ninja llvm@23
+          echo "/opt/homebrew/opt/llvm@23/bin" >> $GITHUB_PATH
+          ls -laR /opt/homebrew/opt/llvm@23/bin/
       - name: Install `ninja` on Windows
         if: startsWith(matrix.metadata.build, 'windows-')
         shell: bash
@@ -252,6 +235,12 @@ jobs:
         shell: bash
         run: rm /usr/bin/link.exe
         if: startsWith(matrix.metadata.build, 'windows-')
+      - name: Cache
+        if: startsWith(runner.name, 'aux-')
+        uses: runs-on/cache@v5
+        with:
+          path: *cargo-cache-paths
+          key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-wasmer-test-${{ matrix.build-what.key }}-api-${{ matrix.metadata.build }}-${{ hashFiles('Cargo.lock') }}
       - name: Lint ${{ matrix.build-what.key }}
         run: ${{ matrix.build-what.lint-cmd }}
       - name: Test V8 API
@@ -296,17 +285,22 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update -y && sudo apt-get install -y ninja-build
-      - name: Install LLVM 22
+      - name: Install LLVM 23
         run: |
           LLVM_DIR=$(pwd)/${{ env.LLVM_DIR }}
           mkdir ${LLVM_DIR}
-          curl -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" --retry 3 --proto '=https' --tlsv1.2 -sSf https://github.com/wasmerio/llvm-custom-builds/releases/download/22.x/llvm-linux-amd64.tar.zst -L -o - | tar --zstd -xf - --strip-components=1 -C ${LLVM_DIR}
+          curl -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" --retry 3 --proto '=https' --tlsv1.2 -sSf https://github.com/wasmerio/llvm-custom-builds/releases/download/23.x/llvm-linux-amd64.tar.zst -L -o - | tar --zstd -xf - --strip-components=1 -C ${LLVM_DIR}
           echo "ENABLE_LLVM=1" >> $GITHUB_ENV
           echo "${LLVM_DIR}/bin" >> $GITHUB_PATH
           echo "${LLVM_DIR}/usr/bin" >> $GITHUB_PATH
-          echo "LLVM_SYS_221_PREFIX=${LLVM_DIR}" >> $GITHUB_ENV
+          echo "LLVM_SYS_231_PREFIX=${LLVM_DIR}" >> $GITHUB_ENV
         env:
           LLVM_DIR: .llvm
+      - name: Cache
+        uses: runs-on/cache@v5
+        with:
+          path: *cargo-cache-paths
+          key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-wasmer-test-build-docs-rs-linux-x64-${{ hashFiles('Cargo.lock') }}
       - name: make test-build-docs-rs-ci
         run: make test-build-docs-rs-ci
   build_linux_riscv64:
@@ -335,6 +329,11 @@ jobs:
       #  with:
       #    toolchain: ${{ steps.load_toolchain.outputs.rust_toolchain }}
       #    target: riscv64gc-unknown-linux-gnu
+      - name: Cache
+        uses: runs-on/cache@v5
+        with:
+          path: ./target/*
+          key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-wasmer-make-build-wasmer-${{ matrix.build-what.key }}-linux-riscv64-${{ hashFiles('Cargo.lock') }}
       - name: Build cross image
         run: |
           docker build -t wasmer/riscv64 ${GITHUB_WORKSPACE}/.github/cross-linux-riscv64/
@@ -398,7 +397,7 @@ jobs:
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             exe: ""
-            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/22.x/llvm-linux-amd64.tar.zst"
+            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/23.x/llvm-linux-amd64.tar.zst"
             # Unfortunately, building a shared lib of the c_api with the V8
             # backend does not work, due to unsupported relocations to hidden
             # symbols in wee8.
@@ -407,19 +406,19 @@ jobs:
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             exe: ""
-            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/22.x/llvm-linux-aarch64.tar.zst"
+            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/23.x/llvm-linux-aarch64.tar.zst"
             supports_v8: false
           - build: macos-arm
-            os: depot-macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             exe: ""
-            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/22.x/llvm-darwin-aarch64.tar.zst"
+            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/23.x/llvm-darwin-aarch64.tar.zst"
             supports_v8: true
           - build: windows-x64
             os: windows-2022
             target: x86_64-pc-windows-msvc
             exe: ".exe"
-            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/22.x/llvm-windows-amd64.tar.zst"
+            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/23.x/llvm-windows-amd64.tar.zst"
             supports_v8: false
           - build: windows-gnu
             target: x86_64-pc-windows-gnu
@@ -497,12 +496,10 @@ jobs:
         if: ${{ matrix.metadata.build == 'windows-gnu' }}
         shell: bash
         run: |
-          mkdir -p /tmp/xwin
           mkdir -p /tmp/xwindownload
           mkdir -p /tmp/xwincache
-          git clone https://github.com/wasmerio/xwin --depth=1 /tmp/xwin
-          cargo build --release --manifest-path=/tmp/xwin/Cargo.toml
-          /tmp/xwin/target/release/xwin \
+          cargo install xwin --locked
+          xwin \
             --accept-license \
             --cache-dir /tmp/xwincache \
             --timeout 180s \
@@ -531,7 +528,7 @@ jobs:
           echo "ENABLE_LLVM=1" >> $GITHUB_ENV
           echo "${LLVM_DIR}/bin" >> $GITHUB_PATH
           echo "${LLVM_DIR}/usr/bin" >> $GITHUB_PATH
-          echo "LLVM_SYS_221_PREFIX=${LLVM_DIR}" >> $GITHUB_ENV
+          echo "LLVM_SYS_231_PREFIX=${LLVM_DIR}" >> $GITHUB_ENV
         env:
           LLVM_DIR: .llvm
       - name: Setup Rust target
@@ -544,10 +541,16 @@ jobs:
           EOF
         if: matrix.metadata.target
       - name: Cache
-        # TODO: v3 is unable to Restore the cache for some reason
+        if: startsWith(runner.name, 'aux-')
+        uses: runs-on/cache@v5
+        with:
+          path: *cargo-cache-paths
+          key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-wasmer-make-build-wasmer-${{ matrix.build-what.key }}-${{ matrix.metadata.build }}-${{ hashFiles('Cargo.lock') }}
+      - name: Cache (R2, non-aux runners)
+        if: ${{ !startsWith(runner.name, 'aux-') }}
         uses: whywaita/actions-cache-s3@v2
         with:
-          path: |
+          path: &r2-cache-paths |
             ~/.cargo/*
             ./target/*
           key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-wasmer-make-build-wasmer-${{ matrix.build-what.key }}-${{ matrix.metadata.build }}
@@ -639,6 +642,8 @@ jobs:
             make: "check-compilers-only-std"
           - description: "VM (baremetal)"
             make: "check-baremetal"
+          - description: "Package (feature sets)"
+            make: "check-package-features"
           - description: "Wasmer-cli"
             make: "test-wasmer-cli"
           - description: "Examples"
@@ -654,24 +659,24 @@ jobs:
             target: x86_64-unknown-linux-gnu
             exe: ""
             wasix_rust_toolchain: true
-            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/22.x/llvm-linux-amd64.tar.zst"
+            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/23.x/llvm-linux-amd64.tar.zst"
           - build: linux-arm64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             exe: ""
             wasix_rust_toolchain: true
-            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/22.x/llvm-linux-aarch64.tar.zst"
+            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/23.x/llvm-linux-aarch64.tar.zst"
           - build: macos-arm
-            os: depot-macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             exe: ""
             wasix_rust_toolchain: true
-            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/22.x/llvm-darwin-aarch64.tar.zst"
+            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/23.x/llvm-darwin-aarch64.tar.zst"
           - build: windows-x64
             os: windows-2022
             target: x86_64-pc-windows-msvc
             exe: ".exe"
-            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/22.x/llvm-windows-amd64.tar.zst"
+            llvm_url: "https://github.com/wasmerio/llvm-custom-builds/releases/download/23.x/llvm-windows-amd64.tar.zst"
           - build: linux-musl
             target: x86_64-unknown-linux-musl
             os: ubuntu-22.04
@@ -789,7 +794,7 @@ jobs:
           curl -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" --retry 3 --proto '=https' --tlsv1.2 -sSf "${{ matrix.metadata.llvm_url }}" -L -o - | tar --zstd -xf - --strip-components=1 -C ${LLVM_DIR}
           echo "${LLVM_DIR}/bin" >> $GITHUB_PATH
           echo "${LLVM_DIR}/usr/bin" >> $GITHUB_PATH
-          echo "LLVM_SYS_221_PREFIX=${LLVM_DIR}" >> $GITHUB_ENV
+          echo "LLVM_SYS_231_PREFIX=${LLVM_DIR}" >> $GITHUB_ENV
           echo "ENABLE_LLVM=1" >> $GITHUB_ENV
         env:
           LLVM_DIR: .llvm
@@ -803,12 +808,16 @@ jobs:
           EOF
         if: matrix.metadata.target
       - name: Cache
-        # TODO: v3 is unable to Restore the cache for some reason
+        if: startsWith(runner.name, 'aux-')
+        uses: runs-on/cache@v5
+        with:
+          path: *cargo-cache-paths
+          key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-wasmer-test-${{ matrix.stage.make }}-${{ matrix.metadata.build }}-${{ hashFiles('Cargo.lock') }}
+      - name: Cache (R2, non-aux runners)
+        if: ${{ !startsWith(runner.name, 'aux-') }}
         uses: whywaita/actions-cache-s3@v2
         with:
-          path: |
-            ~/.cargo/*
-            ./target/*
+          path: *r2-cache-paths
           key: cache-v${{ env.S3_CACHE_VERSION }}-${{ github.repository }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-wasmer-test-${{ matrix.stage.make }}-${{ matrix.metadata.build }}
           aws-s3-bucket: wasmer-rust-artifacts-cache
           aws-access-key-id: ${{ secrets.CLOUDFLARE_ARTIFACTS_CACHE_ACCESS_TOKEN }}

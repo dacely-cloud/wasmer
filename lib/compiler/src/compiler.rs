@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use crate::EH_FRAME_SECTION_NAME;
 use crate::misc::{CompiledFunctionExt, CompiledKind};
@@ -29,13 +29,15 @@ use object::{
     SymbolKind, SymbolScope, elf,
 };
 use std::{boxed::Box, sync::Arc};
+use target_lexicon::BinaryFormat;
 use wasmer_types::{
     CompilationProgressCallback, Features, FunctionIndex, LocalFunctionIndex,
     entity::{EntityRef, PrimaryMap},
     error::CompileError,
     target::{CpuFeature, Target, UserCompilerOptimizations},
 };
-use wasmer_types::{FunctionType, SignatureIndex};
+use wasmer_types::{FunctionType, MemoryIndex, SignatureIndex};
+use wasmer_vm::MemoryStyle;
 #[cfg(feature = "translator")]
 use wasmparser::{Validator, WasmFeatures};
 
@@ -81,6 +83,8 @@ pub enum DeterministicIdComponent {
     Pic,
     #[strum(serialize = "ro_ftable")]
     ReadonlyFuncrefTable,
+    #[strum(serialize = "m0")]
+    EnableM0,
     #[strum(serialize = "unaligned_mem")]
     ExperimentalUnalignedMemoryAccesses,
 }
@@ -100,6 +104,9 @@ pub enum ArtifactFormat {
 pub trait CompilerConfig {
     /// Enable the experimental artifact format.
     fn experimental_artifact(&mut self, _enable: bool) {}
+
+    /// Set the maximum total number of elements allowed in local fixed-size tables.
+    fn max_table_elements(&mut self, _max_table_elements: u32) {}
 
     /// Enable Position Independent Code (PIC).
     ///
@@ -153,6 +160,12 @@ pub trait CompilerConfig {
         // in case they create an IR that they can verify.
     }
 
+    /// For the LLVM compiler, enable m0 optimization that passes pointer to first memory as a hidden argument.
+    fn enable_m0_pass_param(&mut self, _enable: bool) {
+        // By default we do nothing, each backend will need to customize this
+        // in case they create an IR that they can verify.
+    }
+
     /// Gets the custom compiler config
     fn compiler(self: Box<Self>) -> Box<dyn Compiler>;
 
@@ -196,17 +209,11 @@ pub trait Compiler: Send + std::fmt::Debug {
     }
 
     /// Add suggested optimizations to this compiler.
-    ///
-    /// # Note
-    ///
-    /// Not every compiler supports every optimization. This function may fail (i.e. not set the
-    /// suggested optimizations) silently if the underlying compiler does not support one or
-    /// more optimizations.
+    #[deprecated(note = "User compilation options are currently unused")]
     fn with_opts(
         &mut self,
-        suggested_compiler_opts: &UserCompilerOptimizations,
+        _suggested_compiler_opts: &UserCompilerOptimizations,
     ) -> Result<(), CompileError> {
-        _ = suggested_compiler_opts;
         Ok(())
     }
 
@@ -223,7 +230,7 @@ pub trait Compiler: Send + std::fmt::Debug {
         wasm_features.set(WasmFeatures::SIMD, features.simd);
         wasm_features.set(WasmFeatures::TAIL_CALL, features.tail_call);
         wasm_features.set(WasmFeatures::MULTI_MEMORY, features.multi_memory);
-        wasm_features.set(WasmFeatures::MEMORY64, features.memory64);
+        // r enable MEMORY64 as it might lead to a miscompilation.
         wasm_features.set(WasmFeatures::EXCEPTIONS, features.exceptions);
         wasm_features.set(WasmFeatures::EXTENDED_CONST, features.extended_const);
         wasm_features.set(WasmFeatures::RELAXED_SIMD, features.relaxed_simd);
@@ -258,6 +265,11 @@ pub trait Compiler: Send + std::fmt::Debug {
 
     /// Get the middlewares for this compiler
     fn get_middlewares(&self) -> &[Arc<dyn ModuleMiddleware>];
+
+    /// For the LLVM compiler, whether functions pass the first memory as a hidden first argument.
+    fn m0_pass_param_enabled(&self, _memory_styles: &PrimaryMap<MemoryIndex, MemoryStyle>) -> bool {
+        false
+    }
 
     /// Get whether translation-time readonly funcref table analysis should run.
     fn enable_readonly_funcref_table(&self) -> bool {
@@ -437,6 +449,8 @@ pub struct CompiledObjects {
     pub trampoline_object_files: Vec<Vec<u8>>,
     /// Objects for dynamic trampolines.
     pub dynamic_trampoline_object_files: Vec<Vec<u8>>,
+    /// Whether the backend emits per-function trap tables to reference in metadata.
+    pub emit_trap_offsets: bool,
 }
 
 fn emit_wasmer_meta_object(
@@ -450,19 +464,21 @@ fn emit_wasmer_meta_object(
     let section_id = obj.add_section(
         obj.segment_name(StandardSegment::Data).to_vec(),
         crate::WASMER_MODULE_INFO_SECTION_NAME.to_vec(),
-        SectionKind::Other,
+        SectionKind::ReadOnlyData,
     );
     obj.append_section_data(section_id, compile_info_blob, 8);
-    obj.section_mut(section_id).flags = SectionFlags::Elf {
-        sh_type: elf::SHT_PROGBITS,
-        sh_flags: elf::SHF_GNU_RETAIN,
-    };
+    if obj.format() == object::BinaryFormat::Elf {
+        obj.section_mut(section_id).flags = SectionFlags::Elf {
+            sh_type: elf::SHT_PROGBITS,
+            sh_flags: elf::SHF_GNU_RETAIN,
+        };
+    }
 
     // Emit zero sentinel for the .eh_frame section.
     let section_id = obj.add_section(
         obj.segment_name(StandardSegment::Debug).to_vec(),
         EH_FRAME_SECTION_NAME.to_vec(),
-        SectionKind::Debug,
+        SectionKind::Other,
     );
     obj.append_section_data(section_id, &0u64.to_ne_bytes(), 4);
 
@@ -470,12 +486,14 @@ fn emit_wasmer_meta_object(
     let section_id = obj.add_section(
         obj.segment_name(StandardSegment::Data).to_vec(),
         WASMER_FUNCTION_OFFSETS_SECTION_NAME.to_vec(),
-        SectionKind::Other,
+        SectionKind::ReadOnlyDataWithRel,
     );
-    obj.section_mut(section_id).flags = SectionFlags::Elf {
-        sh_type: elf::SHT_PROGBITS,
-        sh_flags: elf::SHF_GNU_RETAIN,
-    };
+    if obj.format() == object::BinaryFormat::Elf {
+        obj.section_mut(section_id).flags = SectionFlags::Elf {
+            sh_type: elf::SHT_PROGBITS,
+            sh_flags: elf::SHF_GNU_RETAIN,
+        };
+    }
     let pointer_size = target
         .triple()
         .pointer_width()
@@ -536,46 +554,50 @@ fn emit_wasmer_meta_object(
         })?;
     }
 
-    let trap_fn_offsets_section_id = obj.add_section(
-        obj.segment_name(StandardSegment::Data).to_vec(),
-        WASMER_TRAP_FUNCTION_OFFSETS_SECTION_NAME.to_vec(),
-        SectionKind::Other,
-    );
-    obj.section_mut(trap_fn_offsets_section_id).flags = SectionFlags::Elf {
-        sh_type: elf::SHT_PROGBITS,
-        sh_flags: elf::SHF_GNU_RETAIN,
-    };
-    for traps_name in (0..compiled_objects.object_files.len())
-        .map(|i| CompiledKind::Local(LocalFunctionIndex::new(i), String::new()).traps_name())
-    {
-        let offset =
-            obj.append_section_data(trap_fn_offsets_section_id, &zero_pointer, pointer_size);
-        let symbol_id = obj.add_symbol(ObjSymbol {
-            name: traps_name.as_bytes().into(),
-            value: 0,
-            size: 0,
-            kind: SymbolKind::Data,
-            scope: SymbolScope::Linkage,
-            weak: true,
-            section: SymbolSection::Undefined,
-            flags: SymbolFlags::None,
-        });
-        obj.add_relocation(
-            trap_fn_offsets_section_id,
-            Relocation {
-                offset,
-                flags: RelocationFlags::Generic {
-                    kind: RelocationKind::Absolute,
-                    encoding: RelocationEncoding::Generic,
-                    size: pointer_bits,
+    if compiled_objects.emit_trap_offsets {
+        let trap_fn_offsets_section_id = obj.add_section(
+            obj.segment_name(StandardSegment::Data).to_vec(),
+            WASMER_TRAP_FUNCTION_OFFSETS_SECTION_NAME.to_vec(),
+            SectionKind::ReadOnlyDataWithRel,
+        );
+        if obj.format() == object::BinaryFormat::Elf {
+            obj.section_mut(trap_fn_offsets_section_id).flags = SectionFlags::Elf {
+                sh_type: elf::SHT_PROGBITS,
+                sh_flags: elf::SHF_GNU_RETAIN,
+            };
+        }
+        for traps_name in (0..compiled_objects.object_files.len())
+            .map(|i| CompiledKind::Local(LocalFunctionIndex::new(i), String::new()).traps_name())
+        {
+            let offset =
+                obj.append_section_data(trap_fn_offsets_section_id, &zero_pointer, pointer_size);
+            let symbol_id = obj.add_symbol(ObjSymbol {
+                name: traps_name.as_bytes().into(),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Data,
+                scope: SymbolScope::Linkage,
+                weak: true,
+                section: SymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            });
+            obj.add_relocation(
+                trap_fn_offsets_section_id,
+                Relocation {
+                    offset,
+                    flags: RelocationFlags::Generic {
+                        kind: RelocationKind::Absolute,
+                        encoding: RelocationEncoding::Generic,
+                        size: pointer_bits,
+                    },
+                    symbol: symbol_id,
+                    addend: 0,
                 },
-                symbol: symbol_id,
-                addend: 0,
-            },
-        )
-        .map_err(|e| {
-            format!("failed to add function trap offset relocation for {traps_name}: {e}")
-        })?;
+            )
+            .map_err(|e| {
+                format!("failed to add function trap offset relocation for {traps_name}: {e}")
+            })?;
+        }
     }
 
     obj.write()
@@ -685,8 +707,24 @@ impl FileSystem for InMemoryFileSystem {
     }
 }
 
-const WASMER_IMAGE_FILENAME: &str = "wasmer-image.so";
+const WASMER_IMAGE_FILENAME: &str = "wasmer-image";
 const WASMER_META_FILENAME: &str = "__wasmer_meta.o";
+const WASMER_LIBRARY_FILENAME: &str = "libwasmer.dylib";
+static WASMER_LIBRARY_TBD: LazyLock<String> = LazyLock::new(|| {
+    let symbols = crate::LIBCALLS_MACHO.keys().copied().sorted().join(", ");
+    format!(
+        r#"--- !tapi-tbd
+ tbd-version: 4
+ targets: [  arm64-macos, arm64e-macos ]
+ install-name: 'libwasmer.dylib'
+ current-version: 1
+ exports:
+   - targets: [ arm64-macos, arm64e-macos ]
+     symbols: [ {symbols} ]
+...
+"#
+    )
+});
 
 /// Emits Wasmer metadata sections and links backend-generated object buffers into a shared object.
 pub fn emit_metadata_and_link(
@@ -697,28 +735,57 @@ pub fn emit_metadata_and_link(
     mut debug_dir: Option<PathBuf>,
     module_hash: Option<String>,
 ) -> Result<Vec<u8>, CompileError> {
+    let format = target.triple().binary_format;
+
     pool.install(|| {
         let meta_object = emit_wasmer_meta_object(target, compile_info_blob, &compiled_objects)
             .map_err(CompileError::Codegen)?;
+        if let Some(debug_dir) = debug_dir.as_mut() {
+            if let Some(ref hash) = module_hash {
+                debug_dir.push(hash);
+            }
+            std::fs::create_dir_all(&debug_dir).ok();
+            let _ = std::fs::write(debug_dir.join(WASMER_META_FILENAME), &meta_object);
+        }
         let CompiledObjects {
+            emit_trap_offsets: _,
             object_files,
             import_trampoline_object_files,
             trampoline_object_files,
             dynamic_trampoline_object_files,
         } = compiled_objects;
         let fs = InMemoryFileSystem::default();
-        let mut link_args = vec![
-            "ld".to_string(),
-            // Allow resolution of the public symbols directly without PLT entries!
-            "-Bsymbolic".to_string(),
-            "-shared".to_string(),
-            "-z".to_string(),
-            "now".to_string(),
-            "-z".to_string(),
-            "relro".to_string(),
-            "-o".to_string(),
-            WASMER_IMAGE_FILENAME.to_string(),
-        ];
+        let mut link_args = match format {
+            BinaryFormat::Macho => {
+                vec![
+                    "ld".to_string(),
+                    "-flavor".to_string(),
+                    "darwin".to_string(),
+                    "-dylib".to_string(),
+                    "-o".to_string(),
+                    WASMER_IMAGE_FILENAME.to_string(),
+                ]
+            }
+            BinaryFormat::Elf => {
+                vec![
+                    "ld".to_string(),
+                    // Allow resolution of the public symbols directly without PLT entries!
+                    "-Bsymbolic".to_string(),
+                    "-shared".to_string(),
+                    "-z".to_string(),
+                    "now".to_string(),
+                    "-z".to_string(),
+                    "relro".to_string(),
+                    "-o".to_string(),
+                    WASMER_IMAGE_FILENAME.to_string(),
+                ]
+            }
+            _ => {
+                return Err(CompileError::UnsupportedTarget(format!(
+                    "unsupported binary format: {format:?}"
+                )));
+            }
+        };
 
         {
             let mut files = fs
@@ -737,11 +804,20 @@ pub fn emit_metadata_and_link(
                 link_args.push(path.display().to_string());
             }
             files.insert(PathBuf::from(WASMER_META_FILENAME), Arc::new(meta_object));
+            if matches!(format, BinaryFormat::Macho) {
+                files.insert(
+                    PathBuf::from(WASMER_LIBRARY_FILENAME),
+                    Arc::new(WASMER_LIBRARY_TBD.as_bytes().to_vec()),
+                );
+            }
         }
         // Keep the synthetic `.eh_frame` terminator after the real CIE/FDE
         // records. Linkers concatenate input sections in object order, and a
         // leading terminator makes frame registration see an empty table.
         link_args.push(WASMER_META_FILENAME.to_string());
+        if matches!(format, BinaryFormat::Macho) {
+            link_args.push(WASMER_LIBRARY_FILENAME.to_string());
+        }
 
         let mut wild_args = Args::new(|| link_args.iter().map(String::as_str)).map_err(|e| {
             CompileError::Codegen(format!("failed to initialize Wild linker: {e:?}"))
@@ -767,14 +843,39 @@ pub fn emit_metadata_and_link(
 
         // If compiler-debug-dir is set, copy the final linked .so image
         // into the module_hash subfolder.
-        if let Some(debug_dir) = debug_dir.as_mut() {
-            if let Some(ref hash) = module_hash {
-                debug_dir.push(hash);
-            }
-            std::fs::create_dir_all(&debug_dir).ok();
-            debug_dir.push(WASMER_IMAGE_FILENAME);
-            let _ = std::fs::write(debug_dir, &image);
+        if let Some(debug_dir) = debug_dir.as_ref() {
+            let suffix = match format {
+                BinaryFormat::Elf => ".so",
+                BinaryFormat::Macho => ".dylib",
+                _ => unreachable!(),
+            };
+            let _ = std::fs::write(
+                debug_dir.join(format!("{WASMER_IMAGE_FILENAME}{suffix}")),
+                &image,
+            );
         }
         Ok(image)
     })
+}
+
+/// Check that the total number of elements in local fixed-size function-reference
+/// tables does not exceed `max_table_elements`.
+pub fn validate_module_fixed_table_size(
+    module: &wasmer_types::ModuleInfo,
+    max_table_elements: u32,
+) -> Result<(), CompileError> {
+    let total_table_elements = module
+        .tables
+        .values()
+        .skip(module.num_imported_tables)
+        .filter(|table| table.is_fixed_funcref_table())
+        .fold(0u32, |total, table| total.saturating_add(table.minimum));
+
+    if total_table_elements > max_table_elements {
+        return Err(CompileError::Resource(format!(
+            "Total fixed table size ({total_table_elements}) is larger than maximum allowed size ({max_table_elements})!"
+        )));
+    }
+
+    Ok(())
 }

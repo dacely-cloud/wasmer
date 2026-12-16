@@ -42,6 +42,9 @@ pub const CANONICAL_NAN_F32: u32 = 0x7fc00000;
 /// Canonical NaN value for f64 type
 pub const CANONICAL_NAN_F64: u64 = 0x7ff8000000000000;
 
+/// Default maximum total number of elements allowed across a module's local tables.
+pub const DEFAULT_MAX_TABLE_ELEMENTS: u32 = 1_000_000;
+
 /// Name of the section used for serialization of the ModuleInfo.
 pub const WASMER_MODULE_INFO_SECTION_NAME: &[u8] = b".w.module_info";
 /// Name of the section used for serialization of the function offsets in a built image.
@@ -50,5 +53,12 @@ pub const WASMER_FUNCTION_OFFSETS_SECTION_NAME: &[u8] = b".w.fn_offsets";
 pub const WASMER_TRAP_FUNCTION_OFFSETS_SECTION_NAME: &[u8] = b".w.trap_fnoffs";
 /// Name of the section used for serialization of function trap information.
 pub const WASMER_TRAPS_SECTION_NAME: &[u8] = b".w.traps";
+/// Compact-unwind encoding flag indicating language-specific exception handling data.
+pub const UNWIND_HAS_LSDA: u32 = 0x4000_0000;
+
 /// ELF's EH frame section name.
 pub const EH_FRAME_SECTION_NAME: &[u8] = b".eh_frame";
+/// Name of the section containing exception handling tags.
+pub const WASMER_EH_TAGS_SECTION_NAME: &[u8] = b"wasmer_eh_tags";
+/// Name of the section containing language-specific exception handling data.
+pub const WASMER_LSDA_SECTION_NAME: &[u8] = b"wasmer_lsda";

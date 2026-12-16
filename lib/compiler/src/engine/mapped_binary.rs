@@ -10,7 +10,7 @@ use std::{os::fd::RawFd, ptr, slice};
 use itertools::Itertools;
 use object::{Object, ObjectSection, ReadRef};
 #[cfg(unix)]
-use object::{ObjectSegment, ObjectSymbol, ObjectSymbolTable, SegmentFlags, elf};
+use object::{ObjectSegment, ObjectSymbol, ObjectSymbolTable, SegmentFlags, elf, macho};
 use wasmer_vm::LibCall;
 #[cfg(unix)]
 use wasmer_vm::libcalls::function_pointer;
@@ -34,7 +34,9 @@ pub type DwarfReader = gimli::EndianArcSlice<gimli::RunTimeEndian>;
 #[derive(Clone)]
 pub(crate) enum DebugInfoSource {
     Bytes(Arc<[u8]>),
-    File(Arc<File>),
+    // CAVEAT: The debug info parsing and trap resolution can happen simultaneously and the opened
+    // files will share e.g. seek position. Thus Mutex is used.
+    File(Arc<Mutex<File>>),
 }
 
 pub(crate) struct DebugInfo {
@@ -72,7 +74,8 @@ impl DebugInfo {
             let elf_data = match self.elf_data.as_ref()? {
                 DebugInfoSource::Bytes(data) => data.clone(),
                 DebugInfoSource::File(file) => {
-                    let mut file = file.try_clone().ok()?;
+                    let guard = file.lock().unwrap();
+                    let mut file = guard.try_clone().ok()?;
                     use std::io::{Read as _, Seek as _};
                     file.rewind().ok()?;
                     let mut data = Vec::new();
@@ -167,10 +170,73 @@ pub static LIBCALLS_ELF: phf::Map<&'static str, LibCall> = phf::phf_map! {
     "wasmer_vm_alloc_exception" => LibCall::AllocException,
     "wasmer_vm_read_exnref" => LibCall::ReadExnRef,
     "wasmer_vm_exception_into_exnref" => LibCall::LibunwindExceptionIntoExnRef,
+    "__gxx_personality_v0" => LibCall::EHPersonality,
     "wasmer_eh_personality" => LibCall::EHPersonality,
     "wasmer_eh_personality2" => LibCall::EHPersonality2,
     "wasmer_vm_dbg_usize" => LibCall::DebugUsize,
     "wasmer_vm_dbg_str" => LibCall::DebugStr,
+};
+
+/// Maps a Mach-O dynamic-relocation symbol name to the `LibCall` it refers to.
+pub static LIBCALLS_MACHO: phf::Map<&'static str, LibCall> = phf::phf_map! {
+    "_ceilf" => LibCall::CeilF32,
+    "_ceil" => LibCall::CeilF64,
+    "_floorf" => LibCall::FloorF32,
+    "_floor" => LibCall::FloorF64,
+    "_nearbyintf" => LibCall::NearestF32,
+    "_nearbyint" => LibCall::NearestF64,
+    "_sqrtf" => LibCall::SqrtF32,
+    "_sqrt" => LibCall::SqrtF64,
+    "_truncf" => LibCall::TruncF32,
+    "_trunc" => LibCall::TruncF64,
+    "_wasmer_vm_f32_ceil" => LibCall::CeilF32,
+    "_wasmer_vm_f64_ceil" => LibCall::CeilF64,
+    "_wasmer_vm_f32_floor" => LibCall::FloorF32,
+    "_wasmer_vm_f64_floor" => LibCall::FloorF64,
+    "_wasmer_vm_f32_nearest" => LibCall::NearestF32,
+    "_wasmer_vm_f64_nearest" => LibCall::NearestF64,
+    "_wasmer_vm_f32_sqrt" => LibCall::SqrtF32,
+    "_wasmer_vm_f64_sqrt" => LibCall::SqrtF64,
+    "_wasmer_vm_f32_trunc" => LibCall::TruncF32,
+    "_wasmer_vm_f64_trunc" => LibCall::TruncF64,
+    "_wasmer_vm_memory32_size" => LibCall::Memory32Size,
+    "_wasmer_vm_imported_memory32_size" => LibCall::ImportedMemory32Size,
+    "_wasmer_vm_table_copy" => LibCall::TableCopy,
+    "_wasmer_vm_table_init" => LibCall::TableInit,
+    "_wasmer_vm_table_fill" => LibCall::TableFill,
+    "_wasmer_vm_table_size" => LibCall::TableSize,
+    "_wasmer_vm_imported_table_size" => LibCall::ImportedTableSize,
+    "_wasmer_vm_table_get" => LibCall::TableGet,
+    "_wasmer_vm_imported_table_get" => LibCall::ImportedTableGet,
+    "_wasmer_vm_table_set" => LibCall::TableSet,
+    "_wasmer_vm_imported_table_set" => LibCall::ImportedTableSet,
+    "_wasmer_vm_table_grow" => LibCall::TableGrow,
+    "_wasmer_vm_imported_table_grow" => LibCall::ImportedTableGrow,
+    "_wasmer_vm_func_ref" => LibCall::FuncRef,
+    "_wasmer_vm_elem_drop" => LibCall::ElemDrop,
+    "_wasmer_vm_memory32_copy" => LibCall::Memory32Copy,
+    "_wasmer_vm_memory32_fill" => LibCall::Memory32Fill,
+    "_wasmer_vm_imported_memory32_fill" => LibCall::ImportedMemory32Fill,
+    "_wasmer_vm_memory32_init" => LibCall::Memory32Init,
+    "_wasmer_vm_data_drop" => LibCall::DataDrop,
+    "_wasmer_vm_raise_trap" => LibCall::RaiseTrap,
+    "_wasmer_vm_memory32_atomic_wait32" => LibCall::Memory32AtomicWait32,
+    "_wasmer_vm_imported_memory32_atomic_wait32" => LibCall::ImportedMemory32AtomicWait32,
+    "_wasmer_vm_memory32_atomic_wait64" => LibCall::Memory32AtomicWait64,
+    "_wasmer_vm_imported_memory32_atomic_wait64" => LibCall::ImportedMemory32AtomicWait64,
+    "_wasmer_vm_memory32_atomic_notify" => LibCall::Memory32AtomicNotify,
+    "_wasmer_vm_imported_memory32_atomic_notify" => LibCall::ImportedMemory32AtomicNotify,
+
+    "_wasmer_vm_throw" => LibCall::Throw,
+    "_wasmer_vm_alloc_exception" => LibCall::AllocException,
+    "_wasmer_vm_read_exnref" => LibCall::ReadExnRef,
+    "_wasmer_vm_exception_into_exnref" => LibCall::LibunwindExceptionIntoExnRef,
+    // Note for macOS, we must use standard C++ personality name in order to trigger emission of the compact
+    // unwind format: https://github.com/llvm/llvm-project/blob/c75421484e8ff4efa83918d3c81300898e67df0f/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AsmBackend.cpp#L593.
+    "___gxx_personality_v0" => LibCall::EHPersonality,
+    "_wasmer_eh_personality2" => LibCall::EHPersonality2,
+    "_wasmer_vm_dbg_usize" => LibCall::DebugUsize,
+    "_wasmer_vm_dbg_str" => LibCall::DebugStr,
 };
 
 #[cfg(unix)]
@@ -192,6 +258,11 @@ impl ImageSegment {
                 p_flags.contains(elf::PF_R),
                 p_flags.contains(elf::PF_W),
                 p_flags.contains(elf::PF_X),
+            ),
+            SegmentFlags::MachO { initprot, .. } => (
+                initprot.contains(macho::VM_PROT_READ),
+                initprot.contains(macho::VM_PROT_WRITE),
+                initprot.contains(macho::VM_PROT_EXECUTE),
             ),
             _ => return Err(format!("unsupported segment flags: {:?}", self.flags)),
         };
@@ -232,7 +303,6 @@ impl ImageSegment {
 pub(crate) struct MemoryMappedBinary {
     #[cfg(unix)]
     base: *mut c_void,
-    #[cfg(unix)]
     size: usize,
 
     // Unwind registry associated with the binary.
@@ -248,6 +318,12 @@ pub(crate) struct MemoryMappedBinary {
 // SAFETY: memory mapped base pointer does not escape the type.
 unsafe impl Send for MemoryMappedBinary {}
 unsafe impl Sync for MemoryMappedBinary {}
+
+impl MemoryMappedBinary {
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+}
 
 #[cfg(unix)]
 impl MemoryMappedBinary {
@@ -306,12 +382,20 @@ impl MemoryMappedBinary {
 
         // Create a contiguous virtual address memory map that will be populated
         // per-partes with the individual protection flags.
-        let map = Self::new_mmap(total_memory_size)?;
+        #[allow(unused_mut)]
+        let mut map = Self::new_mmap(total_memory_size)?;
         let base = map.base();
+        let is_macho = object_file.format() == object::BinaryFormat::MachO;
 
         // Mmap individual load segments
-        for load_segment in segments {
-            // The virtual offset does not need to start at a page boundary.
+        for load_segment in &segments {
+            #[cfg(target_os = "macos")]
+            if !load_segment.mem_address.is_multiple_of(page_size) {
+                return Err(format!(
+                    "Load segment virtual address 0x{:x} is not aligned to host page size 0x{:x}",
+                    load_segment.mem_address, page_size
+                ));
+            }
             if load_segment.file_address % page_size != load_segment.mem_address % page_size {
                 return Err(format!(
                     "Load segment file offset 0x{:x} and virtual address 0x{:x} have incompatible page alignment",
@@ -320,11 +404,20 @@ impl MemoryMappedBinary {
             }
 
             let protection = load_segment.protection()?;
+            // Chained fixups can live in read-only segments. Keep the image
+            // writable (and non-executable) until all fixups have been applied.
+            let protection = if is_macho && protection != libc::PROT_NONE {
+                libc::PROT_READ | libc::PROT_WRITE
+            } else {
+                protection
+            };
 
             let offset = load_segment.mem_address_page_aligned();
             let size = load_segment.file_size_page_aligned();
             let file_offset = load_segment.file_address_page_aligned();
-            let result = if let Some(file) = file {
+            let result = if size == 0 {
+                Ok(())
+            } else if let Some(file) = file {
                 map.map_file(offset, size, protection, file, file_offset)
             } else {
                 map.map_copy(
@@ -386,12 +479,10 @@ impl MemoryMappedBinary {
                         },
                     )
                 ) {
-                    unsafe {
-                        ptr::write_unaligned(
-                            base.add(offset as usize) as *mut usize,
-                            (base as usize).wrapping_add(relocation.addend() as usize),
-                        );
-                    }
+                    map.write_relocation(
+                        offset,
+                        (base as usize).wrapping_add(relocation.addend() as usize),
+                    )?;
                     continue;
                 }
 
@@ -406,48 +497,162 @@ impl MemoryMappedBinary {
                     ));
                 };
 
-                let apply_absolute_relocation = || unsafe {
-                    ptr::write_unaligned(
-                        base.add(offset as usize) as *mut usize,
+                let apply_absolute_relocation = || {
+                    map.write_relocation(
+                        offset,
                         function_pointer(libcall).wrapping_add(relocation.addend() as usize),
-                    );
+                    )
                 };
                 match (architecture, relocation.kind(), rel_flags) {
-                    (_, object::RelocationKind::Absolute, _) => apply_absolute_relocation(),
+                    (_, object::RelocationKind::Absolute, _) => apply_absolute_relocation()?,
                     (
                         object::Architecture::X86_64,
                         object::RelocationKind::Unknown,
                         object::RelocationFlags::Elf {
                             r_type: elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT,
                         },
-                    ) => apply_absolute_relocation(),
+                    ) => apply_absolute_relocation()?,
                     (
                         object::Architecture::Aarch64,
                         object::RelocationKind::Unknown,
                         object::RelocationFlags::Elf {
                             r_type: elf::R_AARCH64_GLOB_DAT | elf::R_AARCH64_JUMP_SLOT,
                         },
-                    ) => apply_absolute_relocation(),
+                    ) => apply_absolute_relocation()?,
                     (
                         object::Architecture::Riscv64,
                         object::RelocationKind::Unknown,
                         object::RelocationFlags::Elf {
                             r_type: elf::R_RISCV_64 | elf::R_RISCV_JUMP_SLOT,
                         },
-                    ) => apply_absolute_relocation(),
+                    ) => apply_absolute_relocation()?,
                     (
                         object::Architecture::LoongArch64,
                         object::RelocationKind::Unknown,
                         object::RelocationFlags::Elf {
                             r_type: elf::R_LARCH_64 | elf::R_LARCH_JUMP_SLOT,
                         },
-                    ) => apply_absolute_relocation(),
+                    ) => apply_absolute_relocation()?,
                     kind => return Err(format!("unsupported dynamic relocation kind {kind:?}")),
                 }
             }
         }
 
+        if let object::File::MachO64(macho) = object_file {
+            map.apply_chained_fixups(macho)?;
+
+            for segment in &segments {
+                let size = segment.mem_size_page_aligned();
+                if size != 0
+                    && unsafe {
+                        libc::mprotect(
+                            base.add(segment.mem_address_page_aligned()),
+                            size,
+                            segment.protection()?,
+                        )
+                    } != 0
+                {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+            }
+
+            #[cfg(target_os = "macos")]
+            if let Some(section) = object_file.section_by_name("__unwind_info") {
+                let text_base = object_file
+                    .segments()
+                    .find(|segment| segment.name().ok().flatten() == Some("__TEXT"))
+                    .ok_or("Mach-O image has no __TEXT segment")?
+                    .address();
+                map.publish_unwind_info_section(text_base, section.address(), section.size())?;
+            }
+        }
+
         Ok(map)
+    }
+
+    // Mach-O images use position-independent code (PIC), so relocations must be
+    // applied once the final mapping address is known.
+    fn apply_chained_fixups<'a, Mach, R>(
+        &self,
+        image: &object::read::macho::MachOFile<'a, Mach, R>,
+    ) -> Result<(), String>
+    where
+        Mach: object::read::macho::MachHeader,
+        R: ReadRef<'a>,
+    {
+        use object::read::macho::Fixup;
+
+        let endian = image.endian();
+        let segments = image.segments().collect_vec();
+        let preferred_load_address = segments
+            .iter()
+            .find(|segment| segment.name().ok().flatten() == Some("__TEXT"))
+            .ok_or("Mach-O image has no __TEXT segment")?
+            .address();
+        let mut commands = image.macho_load_commands().map_err(|e| e.to_string())?;
+        while let Some(command) = commands.next().map_err(|e| e.to_string())? {
+            let Some(command) = command.dyld_chained_fixups().map_err(|e| e.to_string())? else {
+                continue;
+            };
+            let fixups = command
+                .chained_fixups(endian, image.data())
+                .map_err(|e| e.to_string())?;
+            let imports = fixups
+                .imports(endian)
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            for segment in fixups.segments(endian).map_err(|e| e.to_string())? {
+                let segment = segment.map_err(|e| e.to_string())?;
+                let source = segments
+                    .get(segment.index() as usize)
+                    .ok_or("Invalid Mach-O chained fixup segment index")?;
+                let data = source.data().map_err(|e| e.to_string())?;
+                for fixup in segment.fixups(endian, preferred_load_address, data) {
+                    let (offset, fixup) = fixup.map_err(|e| e.to_string())?;
+                    let value = match fixup {
+                        Fixup::Rebase(rebase) if rebase.auth.is_none() => (self.base as usize)
+                            .wrapping_add(preferred_load_address as usize)
+                            .wrapping_add(rebase.target_offset as usize),
+                        Fixup::Bind(bind) if bind.auth.is_none() => {
+                            // The artifact imports from a single dylib: Wasmer.
+                            let import = imports
+                                .get(bind.ordinal as usize)
+                                .ok_or("Invalid Mach-O chained bind ordinal")?;
+                            let symbol = &String::from_utf8_lossy(import.name);
+                            let libcall = LIBCALLS_MACHO.get(symbol).ok_or_else(|| {
+                                format!("unsupported Mach-O chained bind symbol {symbol}")
+                            })?;
+                            function_pointer(*libcall)
+                                .wrapping_add(import.addend as usize)
+                                .wrapping_add(bind.addend as usize)
+                        }
+                        _ => return Err(format!("unsupported Mach-O chained fixup {fixup:?}")),
+                    };
+                    let offset = source
+                        .address()
+                        .checked_add(offset)
+                        .ok_or("Mach-O chained fixup address overflow")?;
+                    self.write_relocation(offset, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_relocation(&self, offset: u64, value: usize) -> Result<(), String> {
+        let err = || "Dynamic relocation exceeds allocated range".to_string();
+        let offset = usize::try_from(offset).map_err(|_| err())?;
+        let end = offset.checked_add(size_of::<usize>()).ok_or_else(err)?;
+        if end > self.size {
+            return Err(err());
+        }
+
+        // TODO: Replace this raw pointer write with a safer write operation.
+        unsafe {
+            ptr::write_unaligned(self.base.cast::<u8>().add(offset).cast::<usize>(), value);
+        }
+        Ok(())
     }
 
     fn new_mmap(size: usize) -> Result<Self, String> {
@@ -495,12 +700,15 @@ impl MemoryMappedBinary {
         unsafe { slice::from_raw_parts(self.base.cast::<u8>(), self.size) }
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub(crate) fn publish_eh_frame_section(
         &mut self,
         address: u64,
         size: u64,
     ) -> Result<(), String> {
+        if address.saturating_add(size) > self.size as u64 {
+            return Err("EH frame section exceeds allocated range".to_string());
+        }
+
         let eh_frame = unsafe {
             slice::from_raw_parts(self.base.cast::<u8>().add(address as usize), size as usize)
         };
@@ -511,12 +719,27 @@ impl MemoryMappedBinary {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn publish_eh_frame_section(
+    fn publish_unwind_info_section(
         &mut self,
-        _address: u64,
-        _size: u64,
+        image_base: u64,
+        address: u64,
+        size: u64,
     ) -> Result<(), String> {
-        Err("ELF artifacts are not supported on macOS".to_string())
+        if address
+            .checked_add(size)
+            .is_none_or(|end| end > self.size as u64)
+            || image_base >= self.size as u64
+        {
+            return Err("Compact unwind section exceeds allocated range".to_string());
+        }
+        let section = unsafe {
+            slice::from_raw_parts(self.base.cast::<u8>().add(address as usize), size as usize)
+        };
+        let base = self.base as usize;
+        self.unwind_registry
+            .as_mut()
+            .expect("unwind registry should remain alive until MemoryMap::drop")
+            .publish_unwind_info(base + image_base as usize..base + self.size, section)
     }
 
     /// Maps an anonymous zero-filled region at `offset` with the given
@@ -643,6 +866,10 @@ impl MemoryMappedBinary {
 #[cfg(unix)]
 impl Drop for MemoryMappedBinary {
     fn drop(&mut self) {
+        // Remove frame metadata before unmapping: another thread can reuse the
+        // address immediately and register its own code in the global registry.
+        drop(self.frame_info_registration.take());
+
         // The registered `.eh_frame` records point into this mmap, so deregister
         // them while the mapping is still live.
         drop(self.unwind_registry.take());
@@ -652,5 +879,65 @@ impl Drop for MemoryMappedBinary {
                 libc::munmap(self.base, self.size);
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::engine::trap::{FunctionExtent, register_frame_info};
+    use std::sync::Barrier;
+    use wasmer_types::{ModuleInfo, entity::PrimaryMap};
+    use wasmer_vm::FunctionBodyPtr;
+
+    #[test]
+    fn concurrent_mapping_drop_deregisters_before_address_reuse() {
+        // Model the ELF artifact lifetime without compiling a module. Linux can
+        // immediately reuse a released mapping on another test thread.
+        let barrier = Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..2_000 {
+                        let size = 4096;
+                        let base = unsafe {
+                            libc::mmap(
+                                ptr::null_mut(),
+                                size,
+                                libc::PROT_READ | libc::PROT_WRITE,
+                                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                                -1,
+                                0,
+                            )
+                        };
+                        assert_ne!(base, libc::MAP_FAILED);
+                        let mut mapping = MemoryMappedBinary {
+                            base,
+                            size,
+                            unwind_registry: None,
+                            frame_info_registration: None,
+                        };
+                        let mut functions = PrimaryMap::new();
+                        functions.push(FunctionExtent {
+                            ptr: FunctionBodyPtr(base.cast()),
+                            length: size,
+                        });
+                        mapping.register_frame_info(
+                            register_frame_info(
+                                Arc::new(ModuleInfo::new()),
+                                &functions.into_boxed_slice(),
+                                None,
+                                base as usize,
+                                None,
+                            )
+                            .unwrap(),
+                        );
+                        drop(mapping);
+                    }
+                });
+            }
+        });
     }
 }

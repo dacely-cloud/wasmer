@@ -3,10 +3,7 @@
 
 //! Module for System V ABI unwind registry.
 
-use core::sync::atomic::{
-    AtomicBool, AtomicUsize,
-    Ordering::{self, Relaxed},
-};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 
 use crate::types::unwind::CompiledFunctionUnwindInfoReference;
@@ -14,9 +11,9 @@ use crate::types::unwind::CompiledFunctionUnwindInfoReference;
 /// Represents a registry of function unwind information for System V ABI.
 pub struct UnwindRegistry {
     published: bool,
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    eh_frames_published: bool,
     registrations: Vec<usize>,
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(target_os = "macos")]
     compact_unwind_mgr: compact_unwind::CompactUnwindManager,
 }
 
@@ -24,10 +21,11 @@ unsafe extern "C" {
     // libunwind import
     fn __register_frame(fde: *const u8);
     fn __deregister_frame(fde: *const u8);
+    fn wasmer_using_libunwind() -> bool;
 }
 
 // Apple-specific unwind functions - the following is taken from LLVM's libunwind itself.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 mod compact_unwind;
 
 /// There are two primary unwinders on Unix platforms: libunwind and libgcc.
@@ -48,53 +46,13 @@ mod compact_unwind;
 /// `__register_frame` so I don't think that interacts with this.
 #[allow(dead_code)]
 fn using_libunwind() -> bool {
-    static USING_LIBUNWIND: AtomicUsize = AtomicUsize::new(LIBUNWIND_UNKNOWN);
-
-    const LIBUNWIND_UNKNOWN: usize = 0;
-    const LIBUNWIND_YES: usize = 1;
-    const LIBUNWIND_NO: usize = 2;
-
-    // On macOS the libgcc interface is never used so libunwind is always used.
-    if cfg!(target_os = "macos") {
-        return true;
-    }
-
-    // TODO: wasmtime started using weak symbol definition that makes the detection
-    // more reliable on linux-musl target: https://github.com/bytecodealliance/wasmtime/pull/9479
-    if cfg!(target_env = "musl") {
-        return true;
-    }
-
-    // On other platforms the unwinder can vary. Sometimes the unwinder is
-    // selected at build time and sometimes it differs at build time and runtime
-    // (or at least I think that's possible). Fall back to a `libc::dlsym` to
-    // figure out what we're using and branch based on that.
+    // dlsym (e.g. on musl target) cannot distinguish reliably LLVM libunwind and the libgcc
+    // if the target binary is statically linked. Probe a
+    // weak symbol in C so the final link determines the registration ABI.
     //
-    // Note that the result of `libc::dlsym` is cached to only look this up
-    // once.
-    match USING_LIBUNWIND.load(Relaxed) {
-        LIBUNWIND_YES => true,
-        LIBUNWIND_NO => false,
-        LIBUNWIND_UNKNOWN => {
-            let looks_like_libunwind = unsafe {
-                !libc::dlsym(
-                    std::ptr::null_mut(),
-                    c"__unw_add_dynamic_fde".as_ptr().cast(),
-                )
-                .is_null()
-            };
-            USING_LIBUNWIND.store(
-                if looks_like_libunwind {
-                    LIBUNWIND_YES
-                } else {
-                    LIBUNWIND_NO
-                },
-                Relaxed,
-            );
-            looks_like_libunwind
-        }
-        _ => unreachable!(),
-    }
+    // On macOS the libgcc interface is never used so libunwind is always used.
+
+    cfg!(target_os = "macos") || unsafe { wasmer_using_libunwind() }
 }
 
 impl UnwindRegistry {
@@ -113,9 +71,9 @@ impl UnwindRegistry {
 
         Self {
             published: false,
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            eh_frames_published: false,
             registrations: Vec::new(),
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(target_os = "macos")]
             compact_unwind_mgr: Default::default(),
         }
     }
@@ -136,9 +94,8 @@ impl UnwindRegistry {
     }
 
     /// Publishes all registered functions (coming from .eh_frame sections).
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     pub fn publish_eh_frame(&mut self, eh_frame: Option<&[u8]>) -> Result<(), String> {
-        if self.published {
+        if self.eh_frames_published {
             return Err("unwind registry has already been published".to_string());
         }
 
@@ -148,13 +105,12 @@ impl UnwindRegistry {
             }
         }
 
-        self.published = true;
+        self.eh_frames_published = true;
 
         Ok(())
     }
 
     #[allow(clippy::cast_ptr_alignment)]
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     unsafe fn register_eh_frames(&mut self, eh_frame: &[u8]) {
         {
             // Validate that the `.eh_frame` is well-formed before registering it.
@@ -218,6 +174,21 @@ impl UnwindRegistry {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn publish_unwind_info(
+        &mut self,
+        image_range: core::ops::Range<usize>,
+        section: &[u8],
+    ) -> Result<(), String> {
+        if self.published {
+            return Err("unwind registry has already been published".to_string());
+        }
+        self.compact_unwind_mgr
+            .publish_unwind_info(image_range, section);
+        self.published = true;
+        Ok(())
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn publish_compact_unwind(
         &mut self,
@@ -257,8 +228,7 @@ extern "C" fn atexit_handler() {
 
 impl Drop for UnwindRegistry {
     fn drop(&mut self) {
-        if self.published {
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        if self.published || self.eh_frames_published {
             // libgcc stores the frame entries as a linked list in decreasing sort order
             // based on the PC value of the registered entry.
             //
@@ -280,7 +250,7 @@ impl Drop for UnwindRegistry {
                 }
             }
 
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(target_os = "macos")]
             {
                 if EXIT_CALLED.load(Ordering::SeqCst) {
                     return;
