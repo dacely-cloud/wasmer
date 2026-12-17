@@ -105,8 +105,9 @@ impl WasmMmap {
                         attempted_delta: Bytes(guard_bytes).try_into().unwrap(),
                     })?;
 
+            // No `MADV_HUGEPAGE` on linear memory (fork); see `VMOwnedMemory::new_internal`.
             let mut new_mmap =
-                Mmap::accessible_reserved(new_bytes, request_bytes, None, MmapType::Private, true)
+                Mmap::accessible_reserved(new_bytes, request_bytes, None, MmapType::Private, false)
                     .map_err(MemoryError::Region)?;
 
             let copy_len = self.alloc.len() - conf.offset_guard_size;
@@ -385,12 +386,17 @@ impl VMOwnedMemory {
             let mapped_pages = memory.minimum;
             let mapped_bytes = mapped_pages.bytes();
 
+            // Fork: linear memory is never advised `MADV_HUGEPAGE`, unlike upstream
+            // 7.6.0. On a host running THP in `madvise` mode the hint would back each
+            // small tenant memory with 2 MiB resident pages, and embedders that reset
+            // with `MADV_DONTNEED` or `mprotect` guard ranges would keep splitting
+            // them. Keeping the hint off matches Wasmer 7.4.0 in every THP mode.
             let mut alloc = Mmap::accessible_reserved(
                 mapped_bytes.0,
                 request_bytes,
                 backing_file,
                 memory_type,
-                true,
+                false,
             )
             .map_err(MemoryError::Region)?;
 

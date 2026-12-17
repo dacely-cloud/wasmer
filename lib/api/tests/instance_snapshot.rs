@@ -985,3 +985,62 @@ fn bounded_plus_guard_tail_is_leak_free_across_tenants() {
         );
     }
 }
+
+/// `VmFlags` of the `/proc/self/smaps` mapping that contains `addr`.
+#[cfg(target_os = "linux")]
+fn smaps_vm_flags(addr: usize) -> String {
+    let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let mut inside = false;
+    for line in smaps.lines() {
+        let range = line.split_whitespace().next().unwrap_or("");
+        if let Some((start, end)) = range.split_once('-')
+            && let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(start, 16),
+                usize::from_str_radix(end, 16),
+            )
+        {
+            inside = (start..end).contains(&addr);
+            continue;
+        }
+        if inside && let Some(flags) = line.strip_prefix("VmFlags:") {
+            return flags.to_string();
+        }
+    }
+    panic!("no smaps mapping contains {addr:#x}");
+}
+
+/// Linear memories must not carry `MADV_HUGEPAGE` (`hg` in smaps). Wasmer
+/// 7.6.0 hints huge pages on every linear-memory mapping; the fork keeps the
+/// 7.4.0 behaviour so a host running THP in `madvise` mode does not turn each
+/// small tenant memory into 2 MiB resident pages, and the embedder's
+/// `MADV_DONTNEED` resets and guard `mprotect`s never split huge pages.
+#[cfg(target_os = "linux")]
+#[test]
+fn linear_memory_is_not_hinted_for_huge_pages() {
+    let mut store = Store::default();
+    let module = Module::new(&store, WAT).unwrap();
+    let instance = Instance::new(&mut store, &module, &imports! {}).unwrap();
+    let mem = instance.exports.get_memory("mem").unwrap().clone();
+    let grow = instance
+        .exports
+        .get_typed_function::<i32, i32>(&store, "grow")
+        .unwrap();
+
+    let assert_not_hinted = |what: &str, addr: usize| {
+        let flags = smaps_vm_flags(addr);
+        assert!(
+            !flags.split_whitespace().any(|flag| flag == "hg"),
+            "{what} is advised MADV_HUGEPAGE: VmFlags:{flags}"
+        );
+    };
+
+    assert_not_hinted("instantiated memory", mem.view(&store).data_ptr() as usize);
+    assert_eq!(grow.call(&mut store, 2).unwrap(), 1);
+    assert_not_hinted("grown memory", mem.view(&store).data_ptr() as usize);
+
+    let shared = Memory::new(&mut store, wasmer::MemoryType::new(1, Some(10), true)).unwrap();
+    assert_not_hinted("shared memory", shared.view(&store).data_ptr() as usize);
+    let mut other = Store::default();
+    let copy = shared.copy_to_store(&store, &mut other).unwrap();
+    assert_not_hinted("copied memory", copy.view(&other).data_ptr() as usize);
+}

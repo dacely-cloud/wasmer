@@ -454,8 +454,9 @@ impl Mmap {
             copy_size = usize::max(copy_size, size_hint);
         }
 
+        // No `MADV_HUGEPAGE` on copies of linear memory (fork); see `VMOwnedMemory::new_internal`.
         let mut new =
-            Self::accessible_reserved(copy_size, self.total_size, None, MmapType::Private, true)?;
+            Self::accessible_reserved(copy_size, self.total_size, None, MmapType::Private, false)?;
         new.as_mut_slice_arbitrary(copy_size)
             .copy_from_slice(self.as_slice_arbitary(copy_size));
         Ok(new)
